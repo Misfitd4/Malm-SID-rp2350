@@ -43,12 +43,12 @@ constexpr uint32_t kAudioWakeThresholdBytes = 128;
 constexpr size_t kSidCommandQueueCapacity = 512;
 constexpr size_t kSidCommandDrainBatch = 48;
 constexpr uint32_t kMidiLedPulseMs = 40;
-constexpr uint32_t kSerialSidIdleMs = 1500;
+constexpr uint32_t kSerialSidIdleMs = 15000;
 constexpr uint32_t kSerialQueueCapacity = 4096;
 constexpr uint32_t kSidEngineQueueHighWater = 256;
 constexpr uint8_t kSerialTimedEventSize = 4;
 constexpr uint8_t kSidDelayAddr = 0xFFu;
-constexpr uint8_t kSidSerialChipMask = 0x01u;
+constexpr uint8_t kSidSerialChipMask = 0x03u;
 constexpr size_t kMaxSerialBytesPerLoop = 1024;
 constexpr size_t kMaxSerialQueueEventsPerLoop = 256;
 constexpr size_t kMaxSidEngineEventsPerLoop = 256;
@@ -249,6 +249,9 @@ uint32_t serialQueueTail = 0;
 uint32_t serialQueueCount = 0;
 uint32_t serialQueueDropped = 0;
 uint32_t serialDelayCarryCycles = 0;
+bool serialSidSawCdcConnection = false;
+bool serialSidLastCdcConnected = false;
+bool usbReenumerationRequested = false;
 SidCommand sidCommandQueue[kSidCommandQueueCapacity];
 uint16_t sidCommandHead = 0;
 uint16_t sidCommandTail = 0;
@@ -272,6 +275,9 @@ float currentMasterVolume = 1.25f;
 float currentStereoBlend = 0.0f;
 bool currentUse6581 = false;
 bool currentSplitStereo = false;
+bool stereoControlsLatched = false;
+float latchedStereoBlend = 0.0f;
+bool latchedSplitStereo = false;
 float currentGlideMs = 0.0f;
 float unisonDetuneCents = 0.0f;
 bool unisonOctaveSpreadEnabled = false;
@@ -1472,9 +1478,54 @@ void resetSerialQueue() {
   serialDelayCarryCycles = 0;
 }
 
+void discardPendingSerialInput() {
+  serialProbeCount = 0;
+  while (Serial.available() > 0) {
+    if (Serial.read() < 0) {
+      break;
+    }
+  }
+}
+
+void requestUsbReenumeration() {
+#if defined(ARDUINO_ARCH_RP2040)
+  usbReenumerationRequested = true;
+#endif
+}
+
+void serviceUsbReenumeration() {
+#if defined(ARDUINO_ARCH_RP2040)
+  if (!usbReenumerationRequested) {
+    return;
+  }
+
+  usbReenumerationRequested = false;
+  Serial.flush();
+  TinyUSBDevice.detach();
+  delay(40);
+  TinyUSBDevice.attach();
+  delay(40);
+#endif
+}
+
+void latchStereoControlsFromPanel(const ControlSurface::SwitchSnapshot& switches) {
+  latchedStereoBlend = stereoBlendFromPot(ControlSurface::pot(ControlSurface::PotId::Reverb));
+  latchedSplitStereo = strcmp(switches.chorus, "off") != 0;
+  stereoControlsLatched = true;
+}
+
 void applySwitchAssignments(const ControlSurface::SwitchSnapshot& switches) {
   currentUse6581 = strcmp(switches.sidChip, "6581") == 0;
-  currentSplitStereo = strcmp(switches.chorus, "off") != 0;
+  if (runtimeMode == RuntimeMode::SerialSidCompat) {
+    if (!stereoControlsLatched) {
+      latchStereoControlsFromPanel(switches);
+    }
+    currentStereoBlend = latchedStereoBlend;
+    currentSplitStereo = latchedSplitStereo;
+  } else {
+    currentStereoBlend = stereoBlendFromPot(ControlSurface::pot(ControlSurface::PotId::Reverb));
+    currentSplitStereo = strcmp(switches.chorus, "off") != 0;
+  }
   const PerformanceMode nextPerformanceMode = decodePerformanceMode(switches);
   const ArpSwitchMode nextArpSwitchMode = decodeArpSwitchMode(switches);
   const EnvelopeTarget nextEnvelopeTarget = decodeEnvelopeTarget(switches);
@@ -1516,7 +1567,11 @@ void enterMidiPanelMode() {
   if (runtimeMode == RuntimeMode::MidiPanel) {
     return;
   }
+  const bool shouldReenumerateUsb = serialSidSawCdcConnection;
   runtimeMode = RuntimeMode::MidiPanel;
+  serialSidSawCdcConnection = false;
+  serialSidLastCdcConnected = false;
+  stereoControlsLatched = false;
   resetSerialQueue();
   withSidLock([&]() {
     sid_engine_reset_queue_state();
@@ -1526,6 +1581,9 @@ void enterMidiPanelMode() {
   ControlSurface::rebasePots();
   lastSwitchBits = ControlSurface::switches().rawBits;
   applySwitchAssignments(ControlSurface::switches());
+  if (shouldReenumerateUsb) {
+    requestUsbReenumeration();
+  }
   printPanelDebugSummary(DebugEventSource::ControlSurfaceMode, "return-midi");
 }
 
@@ -1534,6 +1592,7 @@ void enterSerialSidCompatMode() {
     return;
   }
   runtimeMode = RuntimeMode::SerialSidCompat;
+  latchStereoControlsFromPanel(ControlSurface::switches());
   resetSerialQueue();
   withSidLock([&]() {
     sid_engine_reset_queue_state();
@@ -1544,6 +1603,10 @@ void enterSerialSidCompatMode() {
 }
 
 void queueSerialSidEvent(uint32_t deltaCycles, uint8_t addr, uint8_t value, uint32_t now) {
+  if (!(addr <= 0x18u || addr == kSidDelayAddr)) {
+    return;
+  }
+
   uint32_t totalDelta = deltaCycles;
 
   enterSerialSidCompatMode();
@@ -1612,6 +1675,25 @@ void processSerialSidStream(uint32_t now) {
     serialProbeCount = 0;
     ++eventsQueued;
   }
+}
+
+bool serialSidCdcConnected() {
+#if defined(ARDUINO_ARCH_RP2040)
+  const bool connected = static_cast<bool>(Serial) || Serial.dtr();
+  if (connected) {
+    serialSidSawCdcConnection = true;
+  }
+  return connected;
+#else
+  return true;
+#endif
+}
+
+bool serialSidTransportIdle() {
+  if (serialProbeCount != 0 || serialQueueCount != 0 || Serial.available() > 0) {
+    return false;
+  }
+  return withSidLockResult([&]() { return sid_engine_get_queue_depth(); }) == 0;
 }
 
 void serviceSerialSidPlayback() {
@@ -1809,8 +1891,11 @@ void applyCurrentPanelState() {
   currentArpPattern = decodeArpPatternFromPot(ControlSurface::pot(ControlSurface::PotId::ArpType).out);
 
   const auto& switches = ControlSurface::switches();
+  latchedStereoBlend = currentStereoBlend;
+  latchedSplitStereo = strcmp(switches.chorus, "off") != 0;
+  stereoControlsLatched = false;
   currentUse6581 = strcmp(switches.sidChip, "6581") == 0;
-  currentSplitStereo = strcmp(switches.chorus, "off") != 0;
+  currentSplitStereo = latchedSplitStereo;
   currentPerformanceMode = decodePerformanceMode(switches);
   currentArpSwitchMode = decodeArpSwitchMode(switches);
   currentEnvelopeTarget = decodeEnvelopeTarget(switches);
@@ -2046,10 +2131,24 @@ void loop() {
   serviceSerialSidPlayback();
   updateStatusLed(now);
 
-  if (runtimeMode == RuntimeMode::SerialSidCompat &&
-      (now - lastSerialSidRxMs) > kSerialSidIdleMs) {
-    enterMidiPanelMode();
+  if (runtimeMode == RuntimeMode::SerialSidCompat) {
+    const bool cdcConnected = serialSidCdcConnected();
+    if (serialSidLastCdcConnected && !cdcConnected) {
+      // Drop any unread tail bytes from the previous CDC session so the next
+      // connection starts on a clean 4-byte event boundary.
+      discardPendingSerialInput();
+    }
+    serialSidLastCdcConnected = cdcConnected;
+    const bool transportIdle = serialSidTransportIdle();
+
+    if (serialSidSawCdcConnection && !cdcConnected && transportIdle) {
+      enterMidiPanelMode();
+    } else if ((now - lastSerialSidRxMs) > kSerialSidIdleMs) {
+      enterMidiPanelMode();
+    }
   }
+
+  serviceUsbReenumeration();
 
   if (runtimeMode == RuntimeMode::MidiPanel && (now - lastModRefreshMs) >= kModRefreshMs) {
     lastModRefreshMs = now;
