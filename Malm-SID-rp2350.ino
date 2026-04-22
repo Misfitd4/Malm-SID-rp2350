@@ -36,22 +36,22 @@ constexpr uint32_t kModRefreshMs = 6;
 constexpr int kAudioSampleRate = 44100;
 constexpr size_t kAudioFramesPerService = 96;
 constexpr size_t kAudioRenderBatchFrames = 48;
-constexpr size_t kAudioBufferCount = 16;
-constexpr size_t kAudioBufferWords = 512;
+constexpr size_t kAudioBufferCount = 4;
+constexpr size_t kAudioBufferWords = 128;
 constexpr uint32_t kAudioIdleSleepUs = 32;
-constexpr uint32_t kAudioWakeThresholdBytes = 256;
+constexpr uint32_t kAudioWakeThresholdBytes = 128;
 constexpr size_t kSidCommandQueueCapacity = 512;
 constexpr size_t kSidCommandDrainBatch = 48;
 constexpr uint32_t kMidiLedPulseMs = 40;
 constexpr uint32_t kSerialSidIdleMs = 1500;
 constexpr uint32_t kSerialQueueCapacity = 4096;
-constexpr uint32_t kSidEngineQueueHighWater = 6000;
+constexpr uint32_t kSidEngineQueueHighWater = 256;
 constexpr uint8_t kSerialTimedEventSize = 4;
 constexpr uint8_t kSidDelayAddr = 0xFFu;
 constexpr uint8_t kSidSerialChipMask = 0x01u;
-constexpr size_t kMaxSerialBytesPerLoop = 256;
-constexpr size_t kMaxSerialQueueEventsPerLoop = 64;
-constexpr size_t kMaxSidEngineEventsPerLoop = 64;
+constexpr size_t kMaxSerialBytesPerLoop = 1024;
+constexpr size_t kMaxSerialQueueEventsPerLoop = 256;
+constexpr size_t kMaxSidEngineEventsPerLoop = 256;
 constexpr bool kPanelDebug = false;
 constexpr float kSidPanelMaxVolume = 2.0f;
 constexpr uint8_t kLiveVoiceCount = 3;
@@ -248,6 +248,7 @@ uint32_t serialQueueHead = 0;
 uint32_t serialQueueTail = 0;
 uint32_t serialQueueCount = 0;
 uint32_t serialQueueDropped = 0;
+uint32_t serialDelayCarryCycles = 0;
 SidCommand sidCommandQueue[kSidCommandQueueCapacity];
 uint16_t sidCommandHead = 0;
 uint16_t sidCommandTail = 0;
@@ -1468,6 +1469,7 @@ void resetSerialQueue() {
   serialQueueTail = 0;
   serialQueueCount = 0;
   serialQueueDropped = 0;
+  serialDelayCarryCycles = 0;
 }
 
 void applySwitchAssignments(const ControlSurface::SwitchSnapshot& switches) {
@@ -1542,7 +1544,26 @@ void enterSerialSidCompatMode() {
 }
 
 void queueSerialSidEvent(uint32_t deltaCycles, uint8_t addr, uint8_t value, uint32_t now) {
+  uint32_t totalDelta = deltaCycles;
+
   enterSerialSidCompatMode();
+  lastSerialSidRxMs = now;
+  noteMidiActivity();
+
+  if (addr == kSidDelayAddr) {
+    const uint64_t carried = static_cast<uint64_t>(serialDelayCarryCycles) +
+                             static_cast<uint64_t>(deltaCycles);
+    serialDelayCarryCycles =
+        carried > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(carried);
+    return;
+  }
+
+  if (serialDelayCarryCycles != 0) {
+    const uint64_t carried = static_cast<uint64_t>(serialDelayCarryCycles) +
+                             static_cast<uint64_t>(deltaCycles);
+    totalDelta = carried > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(carried);
+    serialDelayCarryCycles = 0;
+  }
 
   if (serialQueueCount >= kSerialQueueCapacity) {
     serialQueueHead = (serialQueueHead + 1u) % kSerialQueueCapacity;
@@ -1550,13 +1571,11 @@ void queueSerialSidEvent(uint32_t deltaCycles, uint8_t addr, uint8_t value, uint
     ++serialQueueDropped;
   }
 
-  serialQueue[serialQueueTail].deltaCycles = deltaCycles;
+  serialQueue[serialQueueTail].deltaCycles = totalDelta;
   serialQueue[serialQueueTail].addr = addr;
   serialQueue[serialQueueTail].value = value;
   serialQueueTail = (serialQueueTail + 1u) % kSerialQueueCapacity;
   ++serialQueueCount;
-  lastSerialSidRxMs = now;
-  noteMidiActivity();
 }
 
 bool popSerialSidEvent(SerialSidEvent& event) {
@@ -1612,7 +1631,19 @@ void serviceSerialSidPlayback() {
       break;
     }
     if (event.addr == kSidDelayAddr) {
+      const uint64_t carried = static_cast<uint64_t>(serialDelayCarryCycles) +
+                               static_cast<uint64_t>(event.deltaCycles);
+      serialDelayCarryCycles =
+          carried > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(carried);
       continue;
+    }
+
+    uint32_t totalDelta = event.deltaCycles;
+    if (serialDelayCarryCycles != 0) {
+      const uint64_t carried = static_cast<uint64_t>(serialDelayCarryCycles) +
+                               static_cast<uint64_t>(event.deltaCycles);
+      totalDelta = carried > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(carried);
+      serialDelayCarryCycles = 0;
     }
 
     withSidLock([&]() {
@@ -1620,7 +1651,7 @@ void serviceSerialSidPlayback() {
           kSidSerialChipMask,
           static_cast<uint8_t>(event.addr & 0x1Fu),
           event.value,
-          event.deltaCycles);
+          totalDelta);
     });
     ++eventsQueued;
   }
