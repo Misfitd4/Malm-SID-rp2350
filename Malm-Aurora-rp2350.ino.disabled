@@ -1,0 +1,2779 @@
+#include <Arduino.h>
+#include "audio_compat.h"
+#include <MIDI.h>
+#include <math.h>
+#include "malm_hardware.h"
+
+#if defined(ARDUINO_ARCH_RP2040)
+#include <I2S.h>
+#include <pico/mutex.h>
+#endif
+
+#if defined(ARDUINO_ARCH_RP2040)
+#if !defined(USE_TINYUSB)
+#error "RP2350 USB MIDI path expects Arduino-Pico with Tools->USB Stack set to Adafruit TinyUSB."
+#endif
+#include <Adafruit_TinyUSB.h>
+#endif
+
+#include "control_surface.h"
+#include "malm_engine.h"
+
+namespace {
+
+#if defined(ARDUINO_ARCH_RP2040)
+bool core1_separate_stack = true;
+bool core1_disable_systick = true;
+Adafruit_USBD_MIDI usbMidiDevice;
+MIDI_CREATE_INSTANCE(Adafruit_USBD_MIDI, usbMidiDevice, panelUsbMidi);
+I2S rpAudioOut(OUTPUT);
+bool rpAudioReady = false;
+mutex_t synthMutex;
+volatile bool rpAudioCoreStartRequested = false;
+volatile bool rpAudioInitComplete = false;
+volatile uint32_t rpAudioServiceCalls = 0;
+volatile uint32_t rpAudioFramesRendered = 0;
+volatile uint32_t rpAudioUnderflowCount = 0;
+volatile uint32_t rpAudioAvailableMin = 0xFFFFFFFFu;
+volatile uint32_t rpAudioAvailableMax = 0;
+volatile uint32_t rpAudioNoWriteCount = 0;
+volatile uint32_t rpAudioLockWaitCore0Us = 0;
+volatile uint32_t rpAudioLockWaitCore1Us = 0;
+volatile uint32_t rpAudioLockWaitMaxUs = 0;
+volatile uint32_t rpAudioCore1LoopCount = 0;
+volatile uint32_t rpMidiReadCount = 0;
+volatile uint32_t rpControlUpdateCount = 0;
+volatile uint32_t rpAudioDiagLastMs = 0;
+#endif
+
+constexpr uint32_t kControlPollMs = 12;
+constexpr bool kControlSurfaceSerialTest = false;
+constexpr uint32_t kLfoRefreshMs = 4;
+constexpr int kRpAudioSampleRate = 44100;
+constexpr size_t kRpAudioFramesPerService = 96;
+constexpr uint32_t kMidiLedPulseMs = 40;
+constexpr uint32_t kSerialSidIdleMs = 1500;
+constexpr uint8_t kI2sLeftChannel = 0;
+constexpr uint8_t kI2sRightChannel = 1;
+constexpr uint8_t kSerialTimedEventSize = 4;
+constexpr uint8_t kSidDelayAddr = 0xFF;
+constexpr uint32_t kSidClockHz = 985248;
+constexpr uint16_t kSerialQueueCapacity = 2048;
+constexpr float kOutputTrim = 1.0f;
+constexpr float kSubMix = 0.22f;
+constexpr bool kSerialDebug = false;
+constexpr bool kSerialCompatDebug = false;
+constexpr bool kMidiPanelDebug = false;
+constexpr bool kVoiceStateTraceDebug = false;
+constexpr uint32_t kVoiceStateTraceIntervalMs = 1;
+constexpr uint32_t kSerialBaud = kVoiceStateTraceDebug ? 1000000 : 115200;
+constexpr size_t kRpAudioBufferCount = 24;
+constexpr size_t kRpAudioBufferWords = 512;
+constexpr size_t kRpAudioMidiYieldFrames = 12;
+constexpr size_t kRpAudioRenderBatchFrames = 24;
+constexpr uint32_t kRpAudioIdleSleepUs = 32;
+constexpr uint32_t kRpAudioWakeThresholdBytes = 128;
+constexpr uint8_t kLiveVoiceCount = 3;
+constexpr uint8_t kNoteStackSize = 16;
+constexpr uint8_t kNoMidiNote = 0xFF;
+constexpr uint32_t kDefaultArpStepMs = 110;
+constexpr uint16_t kDetuneOffThreshold = 384;
+constexpr uint16_t kDetuneOctaveSpreadCenter = 2048;
+constexpr uint16_t kDetuneOctaveSpreadDeadband = 82;
+constexpr uint16_t kReleaseInfiniteThreshold = 14;
+constexpr uint16_t kReleaseInfiniteReleaseThreshold = 12;
+constexpr float kMaxUnisonDetuneCents = 15.0f;
+constexpr float kPitchLfoMaxCents = 120.0f;
+constexpr float kCutoffLfoMaxNorm = 0.35f;
+constexpr float kPulseWidthLfoMaxNorm = 0.30f;
+constexpr float kDetuneLfoMaxCents = 18.0f;
+constexpr float kPitchEnvMaxCents = 1200.0f;
+constexpr float kFilterEnvMaxNorm = 0.55f;
+constexpr float kWaveMorphTable[] = {0.125f, 0.375f, 0.625f, 0.875f};
+constexpr int kChorusDelayLeftSamples = 16 * AUDIO_BLOCK_SAMPLES;
+constexpr int kChorusDelayRightSamples = 18 * AUDIO_BLOCK_SAMPLES;
+constexpr uint8_t kChorusLeftVoices = 3;
+constexpr uint8_t kChorusRightVoices = 4;
+constexpr float kChorusMixGain = 0.92f;
+constexpr float kReverbWetMax = 0.38f;
+constexpr float kEchoDelayMs = 220.0f;
+constexpr float kEchoFeedbackMin = 0.26f;
+constexpr float kEchoFeedbackMax = 0.72f;
+constexpr float kEchoWetMax = 0.45f;
+constexpr uint32_t kRpAudioDiagIntervalMs = 1000;
+
+enum class RuntimeMode : uint8_t {
+  MidiPanel,
+  SerialSidCompat,
+};
+
+enum class PerformanceMode : uint8_t {
+  Unison,
+  Arp,
+  Poly,
+};
+
+enum class ArpSwitchMode : uint8_t {
+  Hold,
+  Sync,
+  Single,
+};
+
+enum class LfoSwitchMode : uint8_t {
+  Off,
+  On,
+  Sync,
+};
+
+enum class LfoTarget : uint8_t {
+  Pitch,
+  PulseWidth,
+  Waveform,
+  Cutoff,
+  Detune,
+};
+
+enum class LfoWaveform : uint8_t {
+  Triangle,
+  SawForward,
+  SawReverse,
+  Square,
+  Random,
+};
+
+enum class EnvelopeTarget : uint8_t {
+  Off,
+  Filter,
+  Pitch,
+};
+
+enum class EffectMode : uint8_t {
+  Off,
+  Chorus,
+  Echo,
+};
+
+enum class DebugEventSource : uint8_t {
+  Midi,
+  ControlSurfacePot,
+  ControlSurfaceMode,
+};
+
+enum class ArpPattern : uint8_t {
+  Up,
+  Down,
+  UpDown,
+  DownUp,
+  UpDownExclusive,
+  AsPlayed,
+  AsPlayedReverse,
+  Random,
+};
+
+struct SerialSidEvent {
+  uint16_t deltaCycles = 0;
+  uint8_t addr = 0;
+  uint8_t value = 0;
+};
+
+struct NoteStackEntry {
+  uint8_t note = kNoMidiNote;
+  uint8_t velocity = 0;
+};
+
+struct PanelLfo {
+  LfoSwitchMode mode = LfoSwitchMode::Off;
+  LfoTarget target = LfoTarget::Pitch;
+  LfoWaveform waveform = LfoWaveform::Triangle;
+  float rateHz = 1.0f;
+  float depth = 0.0f;
+  float delaySeconds = 0.0f;
+  float phase = 0.0f;
+  float currentValue = 0.0f;
+  float lastRandomValue = 0.0f;
+  uint32_t triggerMicros = 0;
+  uint32_t lastUpdateMicros = 0;
+};
+
+struct ModEnvelope {
+  enum class Stage : uint8_t {
+    Idle,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+  };
+
+  Stage stage = Stage::Idle;
+  float level = 0.0f;
+  uint32_t lastUpdateMicros = 0;
+};
+
+struct ArpNoteState {
+  uint8_t note = kNoMidiNote;
+  uint8_t velocity = 0;
+  uint32_t order = 0;
+  bool pressed = false;
+};
+
+struct SyncDivision {
+  uint8_t pulses;
+  const char* label;
+};
+
+struct SerialCompatDebugStats {
+  uint32_t sessionStartMs = 0;
+  uint32_t eventCount = 0;
+  uint32_t writeCount = 0;
+  uint32_t delayEventCount = 0;
+  uint32_t maxQueueDepth = 0;
+  uint32_t droppedEventCount = 0;
+  uint32_t zeroDeltaWriteCount = 0;
+  uint32_t currentZeroDeltaBurst = 0;
+  uint32_t maxZeroDeltaBurst = 0;
+  uint32_t voiceWriteCount[3] = {0, 0, 0};
+  uint32_t filterWriteCount = 0;
+  uint32_t volumeWriteCount = 0;
+  uint16_t minFilterDeltaCycles = 0xFFFFu;
+  uint16_t minVolumeDeltaCycles = 0xFFFFu;
+  uint16_t maxDeltaCycles = 0;
+};
+
+MalmAuroraEngine synth;
+AudioAmplifier outputTrim;
+AudioEffectChorus chorusLeft;
+AudioEffectChorus chorusRight;
+AudioEffectFreeverbStereo reverb;
+AudioMixer4 echoInputLeft;
+AudioMixer4 echoInputRight;
+AudioEffectDelay echoDelayLeft;
+AudioEffectDelay echoDelayRight;
+
+template <typename Fn>
+void withSynthLock(Fn&& fn) {
+#if defined(ARDUINO_ARCH_RP2040)
+  const uint32_t waitStartUs = micros();
+  mutex_enter_blocking(&synthMutex);
+  const uint32_t waitUs = micros() - waitStartUs;
+  if (rp2040.cpuid() == 0) {
+    rpAudioLockWaitCore0Us += waitUs;
+  } else {
+    rpAudioLockWaitCore1Us += waitUs;
+  }
+  if (waitUs > rpAudioLockWaitMaxUs) {
+    rpAudioLockWaitMaxUs = waitUs;
+  }
+  fn();
+  mutex_exit(&synthMutex);
+#else
+  fn();
+#endif
+}
+
+template <typename Fn>
+auto withSynthLockResult(Fn&& fn) -> decltype(fn()) {
+#if defined(ARDUINO_ARCH_RP2040)
+  const uint32_t waitStartUs = micros();
+  mutex_enter_blocking(&synthMutex);
+  const uint32_t waitUs = micros() - waitStartUs;
+  if (rp2040.cpuid() == 0) {
+    rpAudioLockWaitCore0Us += waitUs;
+  } else {
+    rpAudioLockWaitCore1Us += waitUs;
+  }
+  if (waitUs > rpAudioLockWaitMaxUs) {
+    rpAudioLockWaitMaxUs = waitUs;
+  }
+  auto result = fn();
+  mutex_exit(&synthMutex);
+  return result;
+#else
+  return fn();
+#endif
+}
+AudioMixer4 finalMixLeft;
+AudioMixer4 finalMixRight;
+AudioOutputI2S i2s1;
+AudioConnection patchCord1(synth, 0, outputTrim, 0);
+AudioConnection patchCord2(outputTrim, 0, finalMixLeft, 0);
+AudioConnection patchCord3(outputTrim, 0, finalMixRight, 0);
+AudioConnection patchCord4(outputTrim, 0, chorusLeft, 0);
+AudioConnection patchCord5(outputTrim, 0, chorusRight, 0);
+AudioConnection patchCord6(outputTrim, 0, reverb, 0);
+AudioConnection patchCord7(outputTrim, 0, echoInputLeft, 0);
+AudioConnection patchCord8(chorusLeft, 0, finalMixLeft, 1);
+AudioConnection patchCord9(chorusRight, 0, finalMixRight, 1);
+AudioConnection patchCord10(echoInputLeft, 0, echoDelayLeft, 0);
+AudioConnection patchCord11(echoInputRight, 0, echoDelayRight, 0);
+AudioConnection patchCord12(echoDelayLeft, 0, finalMixLeft, 2);
+AudioConnection patchCord13(echoDelayRight, 0, finalMixRight, 2);
+AudioConnection patchCord14(echoDelayLeft, 0, echoInputRight, 1);
+AudioConnection patchCord15(echoDelayRight, 0, echoInputLeft, 1);
+AudioConnection patchCord16(reverb, 0, finalMixLeft, 3);
+AudioConnection patchCord17(reverb, 1, finalMixRight, 3);
+AudioConnection patchCord18(finalMixLeft, 0, i2s1, kI2sLeftChannel);
+AudioConnection patchCord19(finalMixRight, 0, i2s1, kI2sRightChannel);
+
+uint32_t lastControlPollMs = 0;
+uint32_t midiLedPulseUntilMs = 0;
+uint32_t lastSerialSidRxMs = 0;
+uint32_t lastVoiceStateTraceMs = 0;
+bool lastVoiceStateTraceValid = false;
+char lastVoiceStateTraceLine[384] = {0};
+RuntimeMode runtimeMode = RuntimeMode::MidiPanel;
+uint8_t serialProbeBuffer[kSerialTimedEventSize];
+uint8_t serialProbeCount = 0;
+SerialSidEvent serialQueue[kSerialQueueCapacity];
+uint16_t serialQueueHead = 0;
+uint16_t serialQueueTail = 0;
+uint16_t serialQueueCount = 0;
+bool serialCurrentEventValid = false;
+bool serialCompatClockStarted = false;
+uint64_t serialCurrentEventDueUs = 0;
+SerialSidEvent serialCurrentEvent;
+uint8_t sidRegisters[0x19] = {0};
+bool sidCompatGates[3] = {false, false, false};
+SerialCompatDebugStats serialCompatDebug;
+NoteStackEntry noteStack[kNoteStackSize];
+uint8_t noteCount = 0;
+uint8_t activeVoiceNotes[kLiveVoiceCount] = {kNoMidiNote, kNoMidiNote, kNoMidiNote};
+uint8_t activeVoiceVelocities[kLiveVoiceCount] = {0, 0, 0};
+bool activeVoiceHeld[kLiveVoiceCount] = {false, false, false};
+PerformanceMode currentPerformanceMode = PerformanceMode::Unison;
+ArpSwitchMode currentArpSwitchMode = ArpSwitchMode::Single;
+EnvelopeTarget currentEnvelopeTarget = EnvelopeTarget::Off;
+PanelLfo panelLfos[2];
+float currentLfoContrib[2] = {0.0f, 0.0f};
+ModEnvelope modEnvelope;
+uint32_t lastLfoRefreshMs = 0;
+float basePulseWidthNorm = 0.50f;
+float baseCutoffNorm = 0.85f;
+float baseResonanceNorm = 0.08f;
+float baseMasterGain = 0.45f;
+size_t baseWaveIndex = 2;
+EffectMode currentEffectMode = EffectMode::Off;
+float currentEffectPotNorm = 0.0f;
+float currentReverbRoomSize = 0.20f;
+float currentEchoFeedback = 0.0f;
+float unisonDetuneCents = 0.0f;
+bool unisonOctaveSpreadEnabled = false;
+ArpNoteState arpNotePool[kNoteStackSize];
+uint8_t arpNotePoolCount = 0;
+uint8_t arpSequence[kNoteStackSize * 4];
+uint8_t arpStepIndex = 0;
+uint8_t arpSingleStepsRemaining = 0;
+uint8_t arpMidiClockCounter = 0;
+uint8_t currentArpRangeOctaves = 1;
+float currentArpRateHz = 1000.0f / static_cast<float>(kDefaultArpStepMs);
+ArpPattern currentArpPattern = ArpPattern::Up;
+uint8_t currentArpSyncSubdivision = 3;
+uint8_t currentArpSyncPulses = 24;
+bool arpSingleAwaitingStop = false;
+uint32_t arpOrderCounter = 0;
+uint32_t lastArpStepMs = 0;
+float currentEnvPitchCents = 0.0f;
+float currentEnvFilterNorm = 0.0f;
+bool releaseInfiniteLatched = false;
+short chorusDelayLeftLine[kChorusDelayLeftSamples];
+short chorusDelayRightLine[kChorusDelayRightSamples];
+
+constexpr float kSidAttackMs[16] = {
+    2.0f,   8.0f,   16.0f,   24.0f,
+    38.0f,  56.0f,  68.0f,   80.0f,
+    100.0f, 250.0f, 500.0f,  800.0f,
+    1000.0f, 3000.0f, 5000.0f, 8000.0f,
+};
+
+constexpr float kSidDecayReleaseMs[16] = {
+    6.0f,    24.0f,   48.0f,   72.0f,
+    114.0f,  168.0f,  204.0f,  240.0f,
+    300.0f,  750.0f,  1500.0f, 2400.0f,
+    3000.0f, 9000.0f, 15000.0f, 24000.0f,
+};
+
+constexpr SyncDivision kArpSyncDivisions[] = {
+    {96, "1/1"},
+    {48, "1/2"},
+    {36, "1/2T"},
+    {24, "1/4"},
+    {18, "1/4T"},
+    {12, "1/8"},
+    {9,  "1/8T"},
+    {6,  "1/16"},
+    {4,  "1/16T"},
+    {3,  "1/32"},
+    {2,  "1/32T"},
+    {1,  "1/64"},
+};
+
+float clamp01(float value) {
+  if (value < 0.0f) return 0.0f;
+  if (value > 1.0f) return 1.0f;
+  return value;
+}
+
+float mapPotToAttackMs(uint16_t out) {
+  const float norm = static_cast<float>(out & 0x0F) / 15.0f;
+  return 2.0f + (powf(norm, 2.1f) * 1800.0f);
+}
+
+float mapPotToDecayMs(uint16_t out) {
+  const float norm = static_cast<float>(out & 0x0F) / 15.0f;
+  return 10.0f + (powf(norm, 1.9f) * 2400.0f);
+}
+
+float mapPotToReleaseMs(uint16_t out) {
+  const uint16_t quantized = out & 0x0F;
+  if (releaseInfiniteLatched) {
+    if (quantized <= kReleaseInfiniteReleaseThreshold) {
+      releaseInfiniteLatched = false;
+    }
+  } else if (quantized >= kReleaseInfiniteThreshold) {
+    releaseInfiniteLatched = true;
+  }
+
+  if (releaseInfiniteLatched) {
+    return INFINITY;
+  }
+  const float norm = static_cast<float>(quantized) /
+                     static_cast<float>(kReleaseInfiniteThreshold - 1U);
+  return 12.0f + (powf(norm, 1.9f) * 3200.0f);
+}
+
+float mapPotToSustain(uint16_t out) {
+  return static_cast<float>(out & 0x0F) / 15.0f;
+}
+
+void applyInitialPanelAssignments();
+void enterMidiPanelMode();
+void enterSerialSidCompatMode();
+void resetSerialCompatState();
+void processSerialSidStream(uint32_t now);
+void serviceSerialSidPlayback();
+void queueSerialSidEvent(uint16_t deltaCycles, uint8_t addr, uint8_t value, uint32_t now);
+bool popSerialSidEvent(SerialSidEvent& event);
+void applySidCompatWrite(uint8_t addr, uint8_t value);
+void updateSidCompatVoice(uint8_t voiceIndex);
+void updateSidCompatFilter();
+void printSerialCompatDebugSummary(const char* reason);
+void printMidiPanelDebugSummary(DebugEventSource source, const char* reason);
+void printVoiceStateTrace();
+bool setupRpAudio();
+void serviceRpAudio();
+void printControlSurfacePotTrace(ControlSurface::PotId id, const ControlSurface::PotReading& reading);
+void printControlSurfaceSwitchTrace(const ControlSurface::SwitchSnapshot& switches);
+void serviceControlSurfaceSerialTest();
+void setupUsbMidiTransport();
+void serviceUsbMidiTransport();
+void printRpAudioDiagnostics(uint32_t now);
+void handleUsbMidiClock();
+void handleUsbMidiStart();
+void handleUsbMidiContinue();
+void handleUsbMidiStop();
+void applyPerformanceState(bool resetArp);
+void serviceArp(uint32_t now);
+void triggerPanelLfos(bool resetAllStartTimes, bool resetSyncPhase);
+void applyLfoSettingsFromPanel(uint8_t index);
+void refreshModulatedState();
+void updatePanelLfos();
+void updateModEnvelope();
+void maybeRefreshSwitchState();
+void allNotesOffPerformance();
+void syncPerformanceEngineState();
+void updateEffectRouting();
+PerformanceMode decodePerformanceMode(const ControlSurface::SwitchSnapshot& switches);
+ArpSwitchMode decodeArpSwitchMode(const ControlSurface::SwitchSnapshot& switches);
+EnvelopeTarget decodeEnvelopeTarget(const ControlSurface::SwitchSnapshot& switches);
+EffectMode decodeEffectMode(const char* label);
+LfoSwitchMode decodeLfoMode(const char* label);
+LfoTarget decodeLfoTarget(uint16_t value);
+LfoWaveform decodeLfoWaveformValue(uint16_t value);
+float mapLfoRateFromPot(uint16_t value);
+float mapLfoDelayFromPot(uint16_t value);
+float mapLfoDepthFromPot(uint16_t value);
+float computeLfoContribution(uint8_t index, uint32_t nowMicros);
+float combinedLfoForTarget(LfoTarget target);
+float waveMorphFromIndex(size_t index);
+size_t mapWavePotToWaveIndex(const ControlSurface::PotReading& reading);
+float mapArpRateFromPot(uint16_t value);
+uint8_t mapArpSubdivisionIndexFromPot(uint16_t value);
+uint8_t mapArpRangeOctavesFromPot(uint16_t value);
+ArpPattern decodeArpPatternFromPot(uint16_t value);
+int findNote(uint8_t note);
+void removeNoteAt(uint8_t index);
+int findArpNote(uint8_t note);
+void removeArpNoteAt(uint8_t index);
+void clearArpNotePool();
+void seedArpPoolFromPressedNotes();
+void addOrUpdateArpNote(uint8_t note, uint8_t velocity, bool pressed);
+uint8_t buildArpSequence();
+uint32_t arpStepIntervalMs();
+void resetArpRuntime(bool resetIndex);
+bool arpUsesLatchedPool();
+void refreshArpVoicesAtCurrentStep();
+void serviceArpMidiClockPulse();
+void serviceArpTransportStart();
+void serviceArpTransportStop();
+const char* effectModeName(EffectMode mode);
+
+const char* potDebugLabel(ControlSurface::PotId id) {
+  switch (id) {
+    case ControlSurface::PotId::WavePreset:
+      return "wave";
+    case ControlSurface::PotId::PulseWidth:
+      return "pulsewidth";
+    case ControlSurface::PotId::Detune:
+      return "detune";
+    case ControlSurface::PotId::Volume:
+      return "volume";
+    case ControlSurface::PotId::Cutoff:
+      return "cutoff";
+    case ControlSurface::PotId::Resonance:
+      return "resonance";
+    case ControlSurface::PotId::FilterType:
+      return "filtertype";
+    case ControlSurface::PotId::Glide:
+      return "glide";
+    case ControlSurface::PotId::Reverb:
+      return "reverb";
+    case ControlSurface::PotId::VcaAttack:
+      return "attack";
+    case ControlSurface::PotId::VcaDecay:
+      return "decay";
+    case ControlSurface::PotId::VcaSustain:
+      return "sustain";
+    case ControlSurface::PotId::VcaRelease:
+      return "release";
+    default:
+      return nullptr;
+  }
+}
+
+const char* sidWaveName(uint8_t control) {
+  const uint8_t wave = control & 0xF0u;
+  if (wave & 0x80u) return "noise";
+  if (wave & 0x40u) return "pulse";
+  if (wave & 0x20u) return "saw";
+  if (wave & 0x10u) return "tri";
+  return "off";
+}
+
+const char* sidFilterName(uint8_t sidModeBits) {
+  switch (sidModeBits & 0x07u) {
+    case 0x00:
+      return "off";
+    case 0x01:
+      return "lp";
+    case 0x02:
+      return "bp";
+    case 0x03:
+      return "lp+bp";
+    case 0x04:
+      return "hp";
+    case 0x05:
+      return "lp+hp";
+    case 0x06:
+      return "bp+hp";
+    case 0x07:
+    default:
+      return "lp+bp+hp";
+  }
+}
+
+void noteMidiActivity() {
+  midiLedPulseUntilMs = millis() + kMidiLedPulseMs;
+  digitalWriteFast(LED_BUILTIN, LOW);
+}
+
+void updateStatusLed(uint32_t now) {
+  digitalWriteFast(LED_BUILTIN, now < midiLedPulseUntilMs ? LOW : HIGH);
+}
+
+float waveMorphFromIndex(size_t index) {
+  if (index >= (sizeof(kWaveMorphTable) / sizeof(kWaveMorphTable[0]))) {
+    index = (sizeof(kWaveMorphTable) / sizeof(kWaveMorphTable[0])) - 1;
+  }
+  return kWaveMorphTable[index];
+}
+
+size_t mapWavePotToWaveIndex(const ControlSurface::PotReading& reading) {
+  constexpr size_t kWaveCount = sizeof(kWaveMorphTable) / sizeof(kWaveMorphTable[0]);
+  const uint32_t scaled = static_cast<uint32_t>(reading.out) * kWaveCount;
+  size_t index = scaled / 4096U;
+  if (index >= kWaveCount) {
+    index = kWaveCount - 1;
+  }
+  return index;
+}
+
+void applyWave(const ControlSurface::PotReading& reading) {
+  baseWaveIndex = mapWavePotToWaveIndex(reading);
+  if (runtimeMode == RuntimeMode::MidiPanel) {
+    refreshModulatedState();
+  }
+}
+
+void applyPulseWidth(const ControlSurface::PotReading& reading) {
+  const float norm = static_cast<float>(reading.out) / 4095.0f;
+  basePulseWidthNorm = clamp01(norm);
+  if (runtimeMode == RuntimeMode::MidiPanel) {
+    refreshModulatedState();
+  }
+}
+
+void applyDetune(const ControlSurface::PotReading& reading) {
+  const uint16_t octaveSpreadMin =
+      kDetuneOctaveSpreadCenter > kDetuneOctaveSpreadDeadband
+          ? static_cast<uint16_t>(kDetuneOctaveSpreadCenter - kDetuneOctaveSpreadDeadband)
+          : 0;
+  const uint16_t octaveSpreadMax =
+      static_cast<uint16_t>(
+          min<uint32_t>(4095U, static_cast<uint32_t>(kDetuneOctaveSpreadCenter + kDetuneOctaveSpreadDeadband)));
+
+  if (reading.out <= kDetuneOffThreshold) {
+    unisonDetuneCents = 0.0f;
+    unisonOctaveSpreadEnabled = false;
+  } else if (reading.out < octaveSpreadMin) {
+    const float span = static_cast<float>(octaveSpreadMin - kDetuneOffThreshold);
+    const float norm = span > 0.0f
+                           ? static_cast<float>(reading.out - kDetuneOffThreshold) / span
+                           : 0.0f;
+    unisonDetuneCents = norm * kMaxUnisonDetuneCents;
+    unisonOctaveSpreadEnabled = false;
+  } else if (reading.out <= octaveSpreadMax) {
+    unisonDetuneCents = 0.0f;
+    unisonOctaveSpreadEnabled = true;
+  } else {
+    const float span = static_cast<float>(4095U - octaveSpreadMax);
+    const float norm = span > 0.0f
+                           ? static_cast<float>(reading.out - octaveSpreadMax) / span
+                           : 0.0f;
+    unisonDetuneCents = norm * kMaxUnisonDetuneCents;
+    unisonOctaveSpreadEnabled = true;
+  }
+  syncPerformanceEngineState();
+  if (runtimeMode == RuntimeMode::MidiPanel) {
+    refreshModulatedState();
+  }
+}
+
+void applyVolume(const ControlSurface::PotReading& reading) {
+  (void)reading;
+  baseMasterGain = 0.08f + (ControlSurface::volumeGain() * 0.42f);
+  withSynthLock([&]() { synth.setMasterGain(baseMasterGain); });
+}
+
+void applyCutoff(const ControlSurface::PotReading& reading) {
+  baseCutoffNorm = static_cast<float>(reading.out) / 2047.0f;
+  if (runtimeMode == RuntimeMode::MidiPanel) {
+    refreshModulatedState();
+  }
+}
+
+void applyResonance(const ControlSurface::PotReading& reading) {
+  baseResonanceNorm = static_cast<float>(reading.out & 0x0F) / 15.0f;
+  withSynthLock([&]() { synth.setResonance(baseResonanceNorm); });
+}
+
+void applyFilterType(const ControlSurface::PotReading& reading) {
+  withSynthLock([&]() { synth.setFilterMode(static_cast<uint8_t>(reading.out & 0x07)); });
+}
+
+void applyGlide(const ControlSurface::PotReading& reading) {
+  (void)reading;
+  withSynthLock([&]() { synth.setGlideMs(ControlSurface::glideMs()); });
+  if (runtimeMode == RuntimeMode::MidiPanel) {
+    refreshModulatedState();
+  }
+}
+
+void applyReverbAmount(const ControlSurface::PotReading& reading) {
+  currentEffectPotNorm = static_cast<float>(reading.out) / 4095.0f;
+  updateEffectRouting();
+}
+
+void applyAttack(const ControlSurface::PotReading& reading) {
+  withSynthLock([&]() { synth.setAttackMs(mapPotToAttackMs(reading.out)); });
+}
+
+void applyDecay(const ControlSurface::PotReading& reading) {
+  withSynthLock([&]() { synth.setDecayMs(mapPotToDecayMs(reading.out)); });
+}
+
+void applySustain(const ControlSurface::PotReading& reading) {
+  withSynthLock([&]() { synth.setSustain(mapPotToSustain(reading.out)); });
+}
+
+void applyRelease(const ControlSurface::PotReading& reading) {
+  withSynthLock([&]() { synth.setReleaseMs(mapPotToReleaseMs(reading.out)); });
+}
+
+void applyAssignedPot(ControlSurface::PotId id, const ControlSurface::PotReading& reading) {
+  switch (id) {
+    case ControlSurface::PotId::WavePreset:
+      applyWave(reading);
+      break;
+    case ControlSurface::PotId::PulseWidth:
+      applyPulseWidth(reading);
+      break;
+    case ControlSurface::PotId::Detune:
+      applyDetune(reading);
+      break;
+    case ControlSurface::PotId::Volume:
+      applyVolume(reading);
+      break;
+    case ControlSurface::PotId::Cutoff:
+      applyCutoff(reading);
+      break;
+    case ControlSurface::PotId::Resonance:
+      applyResonance(reading);
+      break;
+    case ControlSurface::PotId::FilterType:
+      applyFilterType(reading);
+      break;
+    case ControlSurface::PotId::Glide:
+      applyGlide(reading);
+      break;
+    case ControlSurface::PotId::Reverb:
+      applyReverbAmount(reading);
+      break;
+    case ControlSurface::PotId::VcaAttack:
+      applyAttack(reading);
+      break;
+    case ControlSurface::PotId::VcaDecay:
+      applyDecay(reading);
+      break;
+    case ControlSurface::PotId::VcaSustain:
+      applySustain(reading);
+      break;
+    case ControlSurface::PotId::VcaRelease:
+      applyRelease(reading);
+      break;
+    case ControlSurface::PotId::EnvAttack:
+    case ControlSurface::PotId::EnvDecay:
+    case ControlSurface::PotId::EnvSustain:
+      if (runtimeMode == RuntimeMode::MidiPanel) {
+        updateModEnvelope();
+        refreshModulatedState();
+      }
+      break;
+    case ControlSurface::PotId::ArpSpeed:
+      currentArpRateHz = mapArpRateFromPot(reading.out);
+      currentArpSyncSubdivision = mapArpSubdivisionIndexFromPot(reading.out);
+      currentArpSyncPulses = kArpSyncDivisions[currentArpSyncSubdivision].pulses;
+      break;
+    case ControlSurface::PotId::ArpRange:
+      currentArpRangeOctaves = mapArpRangeOctavesFromPot(reading.out);
+      if (runtimeMode == RuntimeMode::MidiPanel && currentPerformanceMode == PerformanceMode::Arp) {
+        applyPerformanceState(true);
+      }
+      break;
+    case ControlSurface::PotId::ArpType:
+      currentArpPattern = decodeArpPatternFromPot(reading.out);
+      arpStepIndex = 0;
+      if (runtimeMode == RuntimeMode::MidiPanel && currentPerformanceMode == PerformanceMode::Arp) {
+        applyPerformanceState(true);
+      }
+      break;
+    case ControlSurface::PotId::Lfo1Speed:
+    case ControlSurface::PotId::Lfo1Delay:
+    case ControlSurface::PotId::Lfo1Depth:
+    case ControlSurface::PotId::Lfo1Wave:
+    case ControlSurface::PotId::Lfo1Target:
+      applyLfoSettingsFromPanel(0);
+      if (runtimeMode == RuntimeMode::MidiPanel) {
+        refreshModulatedState();
+      }
+      break;
+    case ControlSurface::PotId::Lfo2Speed:
+    case ControlSurface::PotId::Lfo2Delay:
+    case ControlSurface::PotId::Lfo2Depth:
+    case ControlSurface::PotId::Lfo2Wave:
+    case ControlSurface::PotId::Lfo2Target:
+      applyLfoSettingsFromPanel(1);
+      if (runtimeMode == RuntimeMode::MidiPanel) {
+        refreshModulatedState();
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+void applyInitialPanelAssignments() {
+  for (uint8_t i = 0; i < static_cast<uint8_t>(ControlSurface::PotId::Count); ++i) {
+    const auto id = static_cast<ControlSurface::PotId>(i);
+    applyAssignedPot(id, ControlSurface::pot(id));
+  }
+  maybeRefreshSwitchState();
+  refreshModulatedState();
+}
+
+float mapLfoRateFromPot(uint16_t value) {
+  constexpr float kMinRate = 0.05f;
+  constexpr float kMaxRate = 20.0f;
+  const float norm = static_cast<float>(value) / 4095.0f;
+  return kMinRate * powf(kMaxRate / kMinRate, norm);
+}
+
+float mapLfoDelayFromPot(uint16_t value) {
+  constexpr float kMaxDelaySeconds = 2.5f;
+  return (static_cast<float>(value) / 4095.0f) * kMaxDelaySeconds;
+}
+
+float mapLfoDepthFromPot(uint16_t value) {
+  return static_cast<float>(value) / 4095.0f;
+}
+
+LfoTarget decodeLfoTarget(uint16_t value) {
+  switch (value) {
+    case 0: return LfoTarget::Pitch;
+    case 1: return LfoTarget::PulseWidth;
+    case 2: return LfoTarget::Waveform;
+    case 3: return LfoTarget::Cutoff;
+    case 4:
+    default: return LfoTarget::Detune;
+  }
+}
+
+LfoWaveform decodeLfoWaveformValue(uint16_t value) {
+  switch (value) {
+    case 0: return LfoWaveform::Triangle;
+    case 1: return LfoWaveform::SawForward;
+    case 2: return LfoWaveform::SawReverse;
+    case 3: return LfoWaveform::Square;
+    case 4:
+    default: return LfoWaveform::Random;
+  }
+}
+
+PerformanceMode decodePerformanceMode(const ControlSurface::SwitchSnapshot& switches) {
+  if (strcmp(switches.polyphony, "arp") == 0) return PerformanceMode::Arp;
+  if (strcmp(switches.polyphony, "poly") == 0) return PerformanceMode::Poly;
+  return PerformanceMode::Unison;
+}
+
+ArpSwitchMode decodeArpSwitchMode(const ControlSurface::SwitchSnapshot& switches) {
+  if (strcmp(switches.arpeggiator, "hold") == 0) return ArpSwitchMode::Hold;
+  if (strcmp(switches.arpeggiator, "sync") == 0) return ArpSwitchMode::Sync;
+  return ArpSwitchMode::Single;
+}
+
+EnvelopeTarget decodeEnvelopeTarget(const ControlSurface::SwitchSnapshot& switches) {
+  if (strcmp(switches.envelope, "filter") == 0) return EnvelopeTarget::Filter;
+  if (strcmp(switches.envelope, "pitch") == 0) return EnvelopeTarget::Pitch;
+  return EnvelopeTarget::Off;
+}
+
+EffectMode decodeEffectMode(const char* label) {
+  if (label != nullptr && strcmp(label, "on") == 0) return EffectMode::Chorus;
+  if (label != nullptr && strcmp(label, "echo") == 0) return EffectMode::Echo;
+  return EffectMode::Off;
+}
+
+LfoSwitchMode decodeLfoMode(const char* label) {
+  if (label != nullptr && strcmp(label, "on") == 0) return LfoSwitchMode::On;
+  if (label != nullptr && strcmp(label, "sync") == 0) return LfoSwitchMode::Sync;
+  return LfoSwitchMode::Off;
+}
+
+float mapArpRateFromPot(uint16_t value) {
+  const float norm = static_cast<float>(value) / 100.0f;
+  const float minHz = 0.25f;
+  const float maxHz = 24.0f;
+  float rate = minHz * powf(maxHz / minHz, norm);
+  if (rate < minHz) rate = minHz;
+  if (rate > maxHz) rate = maxHz;
+  return rate;
+}
+
+uint8_t mapArpSubdivisionIndexFromPot(uint16_t value) {
+  constexpr uint8_t kMinSubdivision = 3;
+  constexpr uint8_t kMaxSubdivision = 11;
+  constexpr uint8_t kRange = kMaxSubdivision - kMinSubdivision + 1;
+  if (value >= 99) {
+    return kMaxSubdivision;
+  }
+  uint32_t scaled = static_cast<uint32_t>(value) * kRange + 50U;
+  uint8_t index = static_cast<uint8_t>(scaled / 100U) + kMinSubdivision;
+  if (index > kMaxSubdivision) {
+    index = kMaxSubdivision;
+  }
+  return index;
+}
+
+uint8_t mapArpRangeOctavesFromPot(uint16_t value) {
+  uint8_t octaves = static_cast<uint8_t>(value + 1U);
+  if (octaves < 1) octaves = 1;
+  if (octaves > 4) octaves = 4;
+  return octaves;
+}
+
+ArpPattern decodeArpPatternFromPot(uint16_t value) {
+  switch (value) {
+    case 0: return ArpPattern::Up;
+    case 1: return ArpPattern::Down;
+    case 2: return ArpPattern::UpDown;
+    case 3: return ArpPattern::DownUp;
+    case 4: return ArpPattern::UpDownExclusive;
+    case 5: return ArpPattern::AsPlayed;
+    case 6: return ArpPattern::AsPlayedReverse;
+    case 7:
+    default: return ArpPattern::Random;
+  }
+}
+
+int findNote(uint8_t note) {
+  for (uint8_t i = 0; i < noteCount; ++i) {
+    if (noteStack[i].note == note) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void removeNoteAt(uint8_t index) {
+  if (index >= noteCount) {
+    return;
+  }
+  for (uint8_t i = index; i + 1 < noteCount; ++i) {
+    noteStack[i] = noteStack[i + 1];
+  }
+  --noteCount;
+}
+
+int findArpNote(uint8_t note) {
+  for (uint8_t i = 0; i < arpNotePoolCount; ++i) {
+    if (arpNotePool[i].note == note) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void removeArpNoteAt(uint8_t index) {
+  if (index >= arpNotePoolCount) {
+    return;
+  }
+  for (uint8_t i = index; i + 1 < arpNotePoolCount; ++i) {
+    arpNotePool[i] = arpNotePool[i + 1];
+  }
+  --arpNotePoolCount;
+}
+
+void clearArpNotePool() {
+  arpNotePoolCount = 0;
+}
+
+void addOrUpdateArpNote(uint8_t note, uint8_t velocity, bool pressed) {
+  const int existing = findArpNote(note);
+  if (existing >= 0) {
+    auto& entry = arpNotePool[existing];
+    entry.velocity = velocity;
+    entry.pressed = pressed;
+    entry.order = ++arpOrderCounter;
+    return;
+  }
+
+  if (arpNotePoolCount >= kNoteStackSize) {
+    removeArpNoteAt(0);
+  }
+
+  arpNotePool[arpNotePoolCount].note = note;
+  arpNotePool[arpNotePoolCount].velocity = velocity;
+  arpNotePool[arpNotePoolCount].pressed = pressed;
+  arpNotePool[arpNotePoolCount].order = ++arpOrderCounter;
+  ++arpNotePoolCount;
+}
+
+void seedArpPoolFromPressedNotes() {
+  clearArpNotePool();
+  for (uint8_t i = 0; i < noteCount; ++i) {
+    addOrUpdateArpNote(noteStack[i].note, noteStack[i].velocity, true);
+  }
+}
+
+uint8_t buildArpSequence() {
+  uint8_t ascending[kNoteStackSize];
+  uint8_t ascendingCount = 0;
+  for (uint8_t i = 0; i < arpNotePoolCount; ++i) {
+    const uint8_t note = arpNotePool[i].note;
+    bool duplicate = false;
+    for (uint8_t j = 0; j < ascendingCount; ++j) {
+      if (ascending[j] == note) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate && ascendingCount < kNoteStackSize) {
+      ascending[ascendingCount++] = note;
+    }
+  }
+
+  for (uint8_t i = 0; i < ascendingCount; ++i) {
+    for (uint8_t j = i + 1; j < ascendingCount; ++j) {
+      if (ascending[j] < ascending[i]) {
+        const uint8_t tmp = ascending[i];
+        ascending[i] = ascending[j];
+        ascending[j] = tmp;
+      }
+    }
+  }
+
+  ArpNoteState ordered[kNoteStackSize];
+  uint8_t orderedCount = 0;
+  for (uint8_t i = 0; i < arpNotePoolCount; ++i) {
+    ordered[orderedCount++] = arpNotePool[i];
+  }
+  for (uint8_t i = 0; i < orderedCount; ++i) {
+    for (uint8_t j = i + 1; j < orderedCount; ++j) {
+      if (ordered[j].order < ordered[i].order) {
+        const ArpNoteState tmp = ordered[i];
+        ordered[i] = ordered[j];
+        ordered[j] = tmp;
+      }
+    }
+  }
+
+  uint8_t asPlayed[kNoteStackSize];
+  uint8_t asPlayedCount = 0;
+  for (uint8_t i = 0; i < orderedCount; ++i) {
+    bool duplicate = false;
+    for (uint8_t j = 0; j < asPlayedCount; ++j) {
+      if (asPlayed[j] == ordered[i].note) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate && asPlayedCount < kNoteStackSize) {
+      asPlayed[asPlayedCount++] = ordered[i].note;
+    }
+  }
+
+  uint8_t sequenceCount = 0;
+  auto appendBaseUp = [&](const uint8_t* baseNotes, uint8_t baseCount) {
+    for (uint8_t octave = 0; octave < currentArpRangeOctaves; ++octave) {
+      for (uint8_t i = 0; i < baseCount; ++i) {
+        const int note = static_cast<int>(baseNotes[i]) + (12 * octave);
+        if (note >= 0 && note <= 127 && sequenceCount < sizeof(arpSequence)) {
+          arpSequence[sequenceCount++] = static_cast<uint8_t>(note);
+        }
+      }
+    }
+  };
+  auto appendBaseDown = [&](const uint8_t* baseNotes, uint8_t baseCount) {
+    for (int octave = currentArpRangeOctaves - 1; octave >= 0; --octave) {
+      for (int i = baseCount - 1; i >= 0; --i) {
+        const int note = static_cast<int>(baseNotes[i]) + (12 * octave);
+        if (note >= 0 && note <= 127 && sequenceCount < sizeof(arpSequence)) {
+          arpSequence[sequenceCount++] = static_cast<uint8_t>(note);
+        }
+      }
+    }
+  };
+
+  switch (currentArpPattern) {
+    case ArpPattern::Up:
+      appendBaseUp(ascending, ascendingCount);
+      break;
+    case ArpPattern::Down:
+      appendBaseDown(ascending, ascendingCount);
+      break;
+    case ArpPattern::UpDown:
+      appendBaseUp(ascending, ascendingCount);
+      appendBaseDown(ascending, ascendingCount);
+      break;
+    case ArpPattern::DownUp:
+      appendBaseDown(ascending, ascendingCount);
+      appendBaseUp(ascending, ascendingCount);
+      break;
+    case ArpPattern::UpDownExclusive: {
+      appendBaseUp(ascending, ascendingCount);
+      uint8_t downTemp[kNoteStackSize * 4];
+      uint8_t downTempCount = 0;
+      for (int octave = currentArpRangeOctaves - 1; octave >= 0; --octave) {
+        for (int i = ascendingCount - 1; i >= 0; --i) {
+          const int note = static_cast<int>(ascending[i]) + (12 * octave);
+          if (note >= 0 && note <= 127 && downTempCount < sizeof(downTemp)) {
+            downTemp[downTempCount++] = static_cast<uint8_t>(note);
+          }
+        }
+      }
+      for (uint8_t i = 1; i + 1 < downTempCount && sequenceCount < sizeof(arpSequence); ++i) {
+        arpSequence[sequenceCount++] = downTemp[i];
+      }
+      break;
+    }
+    case ArpPattern::AsPlayed:
+      appendBaseUp(asPlayed, asPlayedCount);
+      break;
+    case ArpPattern::AsPlayedReverse: {
+      uint8_t reverse[kNoteStackSize];
+      for (uint8_t i = 0; i < asPlayedCount; ++i) {
+        reverse[i] = asPlayed[asPlayedCount - 1 - i];
+      }
+      appendBaseUp(reverse, asPlayedCount);
+      break;
+    }
+    case ArpPattern::Random:
+    default:
+      appendBaseUp(ascending, ascendingCount);
+      break;
+  }
+
+  return sequenceCount;
+}
+
+uint32_t arpStepIntervalMs() {
+  if (currentArpRateHz <= 0.0f) {
+    return kDefaultArpStepMs;
+  }
+  const uint32_t interval = static_cast<uint32_t>((1000.0f / currentArpRateHz) + 0.5f);
+  return interval == 0 ? 1 : interval;
+}
+
+void resetArpRuntime(bool resetIndex) {
+  if (resetIndex) {
+    arpStepIndex = 0;
+  }
+  arpSingleAwaitingStop = false;
+  arpSingleStepsRemaining = 0;
+  arpMidiClockCounter = 0;
+  lastArpStepMs = millis();
+}
+
+bool arpUsesLatchedPool() {
+  return currentPerformanceMode == PerformanceMode::Arp &&
+         currentArpSwitchMode != ArpSwitchMode::Single;
+}
+
+void refreshArpVoicesAtCurrentStep() {
+  const uint8_t sequenceCount = buildArpSequence();
+  if (sequenceCount == 0) {
+    return;
+  }
+
+  if (arpStepIndex >= sequenceCount) {
+    arpStepIndex %= sequenceCount;
+  }
+
+  const uint8_t note =
+      currentArpPattern == ArpPattern::Random ? arpSequence[random(sequenceCount)] : arpSequence[arpStepIndex];
+  uint8_t velocity = 100;
+  if (noteCount > 0) {
+    velocity = noteStack[noteCount - 1].velocity == 0 ? 100 : noteStack[noteCount - 1].velocity;
+  } else {
+    velocity = activeVoiceVelocities[0] == 0 ? 100 : activeVoiceVelocities[0];
+  }
+
+  for (uint8_t voice = 0; voice < kLiveVoiceCount; ++voice) {
+    assignVoice(voice, note, velocity);
+  }
+  refreshModulatedState();
+}
+
+void triggerPanelLfos(bool resetAllStartTimes, bool resetSyncPhase) {
+  const uint32_t now = micros();
+  for (auto& lfo : panelLfos) {
+    if (resetAllStartTimes || lfo.triggerMicros == 0) {
+      lfo.triggerMicros = now;
+    }
+    if (lfo.lastUpdateMicros == 0 || resetAllStartTimes) {
+      lfo.lastUpdateMicros = now;
+    }
+    if (resetSyncPhase && lfo.mode == LfoSwitchMode::Sync) {
+      lfo.phase = 0.0f;
+      lfo.currentValue = 0.0f;
+      lfo.lastUpdateMicros = now;
+      lfo.triggerMicros = now;
+    }
+  }
+}
+
+float computeLfoContribution(uint8_t index, uint32_t nowMicros) {
+  if (index >= 2) {
+    return 0.0f;
+  }
+  PanelLfo& lfo = panelLfos[index];
+  if (lfo.mode == LfoSwitchMode::Off || lfo.depth <= 0.0f) {
+    lfo.currentValue = 0.0f;
+    return 0.0f;
+  }
+
+  if (lfo.lastUpdateMicros == 0) {
+    lfo.lastUpdateMicros = nowMicros;
+  }
+  float deltaTime = static_cast<float>(nowMicros - lfo.lastUpdateMicros) / 1000000.0f;
+  lfo.lastUpdateMicros = nowMicros;
+  lfo.phase += lfo.rateHz * deltaTime;
+  bool wrapped = false;
+  if (lfo.phase >= 1.0f) {
+    lfo.phase -= floorf(lfo.phase);
+    wrapped = true;
+  }
+
+  float value = 0.0f;
+  switch (lfo.waveform) {
+    case LfoWaveform::Triangle:
+      value = 4.0f * fabsf(lfo.phase - 0.5f) - 1.0f;
+      break;
+    case LfoWaveform::SawForward:
+      value = 2.0f * lfo.phase - 1.0f;
+      break;
+    case LfoWaveform::SawReverse:
+      value = 1.0f - 2.0f * lfo.phase;
+      break;
+    case LfoWaveform::Square:
+      value = lfo.phase < 0.5f ? 1.0f : -1.0f;
+      break;
+    case LfoWaveform::Random:
+    default:
+      if (wrapped) {
+        lfo.lastRandomValue = static_cast<float>(random(-10000, 10001)) / 10000.0f;
+      }
+      value = lfo.lastRandomValue;
+      break;
+  }
+
+  float fade = 1.0f;
+  if (lfo.delaySeconds > 0.0f) {
+    const uint32_t delayMicros = static_cast<uint32_t>(lfo.delaySeconds * 1000000.0f);
+    const uint32_t elapsed = nowMicros - lfo.triggerMicros;
+    fade = elapsed >= delayMicros ? 1.0f
+                                  : static_cast<float>(elapsed) / static_cast<float>(delayMicros);
+  }
+
+  lfo.currentValue = value * lfo.depth * fade;
+  return lfo.currentValue;
+}
+
+void updatePanelLfos() {
+  const uint32_t nowMicros = micros();
+  for (uint8_t i = 0; i < 2; ++i) {
+    currentLfoContrib[i] = computeLfoContribution(i, nowMicros);
+  }
+}
+
+float combinedLfoForTarget(LfoTarget target) {
+  float total = 0.0f;
+  for (uint8_t i = 0; i < 2; ++i) {
+    if (panelLfos[i].target == target) {
+      total += currentLfoContrib[i];
+    }
+  }
+  if (total > 1.0f) total = 1.0f;
+  if (total < -1.0f) total = -1.0f;
+  return total;
+}
+
+void updateModEnvelope() {
+  const float attack = mapPotToAttackMs(ControlSurface::pot(ControlSurface::PotId::EnvAttack).out) * 0.001f;
+  const float decay = mapPotToDecayMs(ControlSurface::pot(ControlSurface::PotId::EnvDecay).out) * 0.001f;
+  const float sustain = mapPotToSustain(ControlSurface::pot(ControlSurface::PotId::EnvSustain).out);
+  const float release = mapPotToReleaseMs(ControlSurface::pot(ControlSurface::PotId::VcaRelease).out) * 0.001f;
+  const uint32_t now = micros();
+  if (modEnvelope.lastUpdateMicros == 0) {
+    modEnvelope.lastUpdateMicros = now;
+  }
+  float dt = static_cast<float>(now - modEnvelope.lastUpdateMicros) / 1000000.0f;
+  modEnvelope.lastUpdateMicros = now;
+  if (dt > 0.1f) dt = 0.1f;
+
+  switch (modEnvelope.stage) {
+    case ModEnvelope::Stage::Idle:
+      modEnvelope.level = 0.0f;
+      break;
+    case ModEnvelope::Stage::Attack:
+      if (attack > 0.001f) {
+        modEnvelope.level += dt / attack;
+        if (modEnvelope.level >= 1.0f) {
+          modEnvelope.level = 1.0f;
+          modEnvelope.stage = ModEnvelope::Stage::Decay;
+        }
+      } else {
+        modEnvelope.level = 1.0f;
+        modEnvelope.stage = ModEnvelope::Stage::Decay;
+      }
+      break;
+    case ModEnvelope::Stage::Decay:
+      if (decay > 0.001f) {
+        modEnvelope.level -= dt / decay * (1.0f - sustain);
+        if (modEnvelope.level <= sustain) {
+          modEnvelope.level = sustain;
+          modEnvelope.stage = ModEnvelope::Stage::Sustain;
+        }
+      } else {
+        modEnvelope.level = sustain;
+        modEnvelope.stage = ModEnvelope::Stage::Sustain;
+      }
+      break;
+    case ModEnvelope::Stage::Sustain:
+      modEnvelope.level = sustain;
+      break;
+    case ModEnvelope::Stage::Release:
+      if (release > 0.001f) {
+        modEnvelope.level -= dt / release * fmaxf(modEnvelope.level, sustain);
+        if (modEnvelope.level <= 0.0f) {
+          modEnvelope.level = 0.0f;
+          modEnvelope.stage = ModEnvelope::Stage::Idle;
+        }
+      } else {
+        modEnvelope.level = 0.0f;
+        modEnvelope.stage = ModEnvelope::Stage::Idle;
+      }
+      break;
+  }
+
+  switch (currentEnvelopeTarget) {
+    case EnvelopeTarget::Pitch:
+      currentEnvPitchCents = modEnvelope.level * kPitchEnvMaxCents;
+      currentEnvFilterNorm = 0.0f;
+      break;
+    case EnvelopeTarget::Filter:
+      currentEnvPitchCents = 0.0f;
+      currentEnvFilterNorm = modEnvelope.level * kFilterEnvMaxNorm;
+      break;
+    case EnvelopeTarget::Off:
+    default:
+      currentEnvPitchCents = 0.0f;
+      currentEnvFilterNorm = 0.0f;
+      break;
+  }
+}
+
+void applyLfoSettingsFromPanel(uint8_t index) {
+  if (index >= 2) {
+    return;
+  }
+  PanelLfo& lfo = panelLfos[index];
+  const auto speedId = index == 0 ? ControlSurface::PotId::Lfo1Speed : ControlSurface::PotId::Lfo2Speed;
+  const auto delayId = index == 0 ? ControlSurface::PotId::Lfo1Delay : ControlSurface::PotId::Lfo2Delay;
+  const auto depthId = index == 0 ? ControlSurface::PotId::Lfo1Depth : ControlSurface::PotId::Lfo2Depth;
+  const auto waveId = index == 0 ? ControlSurface::PotId::Lfo1Wave : ControlSurface::PotId::Lfo2Wave;
+  const auto targetId = index == 0 ? ControlSurface::PotId::Lfo1Target : ControlSurface::PotId::Lfo2Target;
+  lfo.rateHz = mapLfoRateFromPot(ControlSurface::pot(speedId).out);
+  lfo.delaySeconds = mapLfoDelayFromPot(ControlSurface::pot(delayId).out);
+  lfo.depth = mapLfoDepthFromPot(ControlSurface::pot(depthId).out);
+  lfo.waveform = decodeLfoWaveformValue(ControlSurface::pot(waveId).out);
+  lfo.target = decodeLfoTarget(ControlSurface::pot(targetId).out);
+}
+
+void silenceLiveVoices() {
+  withSynthLock([&]() {
+    for (uint8_t voice = 0; voice < kLiveVoiceCount; ++voice) {
+      synth.silenceVoiceSlot(voice);
+    }
+  });
+  for (uint8_t voice = 0; voice < kLiveVoiceCount; ++voice) {
+    activeVoiceNotes[voice] = kNoMidiNote;
+    activeVoiceVelocities[voice] = 0;
+    activeVoiceHeld[voice] = false;
+  }
+}
+
+void releaseLiveVoices() {
+  withSynthLock([&]() {
+    for (uint8_t voice = 0; voice < kLiveVoiceCount; ++voice) {
+      if (activeVoiceNotes[voice] != kNoMidiNote && activeVoiceHeld[voice]) {
+        synth.releaseVoiceSlot(voice);
+      }
+    }
+  });
+  for (uint8_t voice = 0; voice < kLiveVoiceCount; ++voice) {
+    activeVoiceHeld[voice] = false;
+  }
+}
+
+void syncPerformanceEngineState() {
+  const bool stackedMonoMode =
+      currentPerformanceMode == PerformanceMode::Unison ||
+      currentPerformanceMode == PerformanceMode::Arp;
+  withSynthLock([&]() {
+    synth.setSingleOscillatorMode(stackedMonoMode);
+    synth.setUnisonPhaseLockEnabled(stackedMonoMode &&
+                                    fabsf(unisonDetuneCents) <= 0.001f);
+    for (uint8_t voice = kLiveVoiceCount; voice < MalmAuroraEngine::kVoiceCount; ++voice) {
+      synth.silenceVoiceSlot(voice);
+    }
+  });
+}
+
+void updateEffectRouting() {
+  const float amount = clamp01(currentEffectPotNorm);
+  currentReverbRoomSize = 0.18f + (powf(amount, 0.75f) * 0.78f);
+  currentEchoFeedback = kEchoFeedbackMin + (amount * (kEchoFeedbackMax - kEchoFeedbackMin));
+
+  reverb.roomsize(currentReverbRoomSize);
+  reverb.damping(0.20f + (sqrtf(amount) * 0.55f));
+
+  chorusLeft.voices(0);
+  chorusRight.voices(0);
+
+  echoDelayLeft.disable(0);
+  echoDelayRight.disable(0);
+  echoInputLeft.gain(0, 0.0f);
+  echoInputLeft.gain(1, 0.0f);
+  echoInputRight.gain(0, 0.0f);
+  echoInputRight.gain(1, 0.0f);
+
+  finalMixLeft.gain(0, 1.0f);
+  finalMixRight.gain(0, 1.0f);
+  finalMixLeft.gain(1, 0.0f);
+  finalMixRight.gain(1, 0.0f);
+  finalMixLeft.gain(2, 0.0f);
+  finalMixRight.gain(2, 0.0f);
+  finalMixLeft.gain(3, 0.0f);
+  finalMixRight.gain(3, 0.0f);
+
+  switch (currentEffectMode) {
+    case EffectMode::Chorus:
+      chorusLeft.voices(kChorusLeftVoices);
+      chorusRight.voices(kChorusRightVoices);
+      finalMixLeft.gain(0, 0.0f);
+      finalMixRight.gain(0, 0.0f);
+      finalMixLeft.gain(1, kChorusMixGain);
+      finalMixRight.gain(1, kChorusMixGain);
+      finalMixLeft.gain(3, amount * kReverbWetMax);
+      finalMixRight.gain(3, amount * kReverbWetMax);
+      break;
+    case EffectMode::Echo:
+      echoDelayLeft.delay(0, kEchoDelayMs);
+      echoDelayRight.delay(0, kEchoDelayMs);
+      echoInputLeft.gain(0, 0.60f + (amount * 0.35f));
+      echoInputLeft.gain(1, currentEchoFeedback);
+      echoInputRight.gain(0, 0.0f);
+      echoInputRight.gain(1, currentEchoFeedback);
+      finalMixLeft.gain(0, 0.88f);
+      finalMixRight.gain(0, 0.88f);
+      finalMixLeft.gain(2, amount * kEchoWetMax);
+      finalMixRight.gain(2, amount * kEchoWetMax);
+      break;
+    case EffectMode::Off:
+    default:
+      break;
+  }
+}
+
+void assignVoice(uint8_t slot, uint8_t note, uint8_t velocity) {
+  if (slot >= kLiveVoiceCount) {
+    return;
+  }
+  if (note == kNoMidiNote) {
+    if (activeVoiceNotes[slot] != kNoMidiNote && activeVoiceHeld[slot]) {
+      withSynthLock([&]() { synth.releaseVoiceSlot(slot); });
+    }
+    activeVoiceHeld[slot] = false;
+    return;
+  }
+
+  if (activeVoiceNotes[slot] != note || !activeVoiceHeld[slot]) {
+    withSynthLock([&]() { synth.triggerVoiceSlot(slot, note, velocity); });
+  }
+  activeVoiceNotes[slot] = note;
+  activeVoiceVelocities[slot] = velocity;
+  activeVoiceHeld[slot] = true;
+}
+
+void refreshModulatedState() {
+  if (runtimeMode != RuntimeMode::MidiPanel) {
+    return;
+  }
+
+  updatePanelLfos();
+  updateModEnvelope();
+
+  const float lfoWave = 0.0f;
+  int waveIndex = static_cast<int>(baseWaveIndex) + static_cast<int>(roundf(lfoWave * 1.5f));
+  if (waveIndex < 0) waveIndex = 0;
+  if (waveIndex >= static_cast<int>(sizeof(kWaveMorphTable) / sizeof(kWaveMorphTable[0]))) {
+    waveIndex = static_cast<int>(sizeof(kWaveMorphTable) / sizeof(kWaveMorphTable[0])) - 1;
+  }
+  float pulseWidth = basePulseWidthNorm + (combinedLfoForTarget(LfoTarget::PulseWidth) * kPulseWidthLfoMaxNorm);
+  pulseWidth = clamp01(pulseWidth);
+
+  float cutoff = baseCutoffNorm + (combinedLfoForTarget(LfoTarget::Cutoff) * kCutoffLfoMaxNorm) + currentEnvFilterNorm;
+  const float clampedCutoff = clamp01(cutoff);
+
+  const float pitchLfoCents = combinedLfoForTarget(LfoTarget::Pitch) * kPitchLfoMaxCents;
+  const float detuneLfoCents =
+      (currentPerformanceMode == PerformanceMode::Unison ||
+       currentPerformanceMode == PerformanceMode::Arp)
+          ? combinedLfoForTarget(LfoTarget::Detune) * kDetuneLfoMaxCents
+          : 0.0f;
+  withSynthLock([&]() {
+    synth.setWaveMorph(waveMorphFromIndex(static_cast<size_t>(waveIndex)));
+    synth.setPulseWidth(pulseWidth);
+    synth.setCutoffNormalized(clampedCutoff);
+    synth.setResonance(baseResonanceNorm);
+    synth.setMasterGain(baseMasterGain);
+
+    for (uint8_t voice = 0; voice < kLiveVoiceCount; ++voice) {
+      const uint8_t note = activeVoiceNotes[voice];
+      if (note == kNoMidiNote) {
+        continue;
+      }
+
+      float cents = pitchLfoCents + currentEnvPitchCents;
+      if (currentPerformanceMode == PerformanceMode::Unison ||
+          currentPerformanceMode == PerformanceMode::Arp) {
+        if (voice == 1) {
+          if (unisonOctaveSpreadEnabled) {
+            cents -= 1200.0f;
+          }
+          cents += unisonDetuneCents + detuneLfoCents;
+        } else if (voice == 2) {
+          if (unisonOctaveSpreadEnabled) {
+            cents -= 2400.0f;
+          }
+          cents -= unisonDetuneCents + detuneLfoCents;
+        }
+      }
+
+      const float frequency =
+          440.0f * powf(2.0f, ((static_cast<int>(note) - 69) / 12.0f) + (cents / 1200.0f));
+      synth.setVoiceTargetFrequency(voice, frequency);
+    }
+  });
+}
+
+void applyUnisonState() {
+  if (noteCount == 0) {
+    releaseLiveVoices();
+    return;
+  }
+
+  const NoteStackEntry& entry = noteStack[noteCount - 1];
+  for (uint8_t voice = 0; voice < kLiveVoiceCount; ++voice) {
+    assignVoice(voice, entry.note, entry.velocity == 0 ? 100 : entry.velocity);
+  }
+  refreshModulatedState();
+}
+
+void applyPolyState() {
+  const uint8_t activeCount = noteCount < kLiveVoiceCount ? noteCount : kLiveVoiceCount;
+  const uint8_t startIndex = noteCount > kLiveVoiceCount ? noteCount - kLiveVoiceCount : 0;
+  for (uint8_t voice = 0; voice < kLiveVoiceCount; ++voice) {
+    if (voice < activeCount) {
+      const NoteStackEntry& entry = noteStack[startIndex + voice];
+      assignVoice(voice, entry.note, entry.velocity == 0 ? 100 : entry.velocity);
+    } else {
+      assignVoice(voice, kNoMidiNote, 0);
+    }
+  }
+  refreshModulatedState();
+}
+
+void applyArpState(bool resetArp) {
+  const uint8_t sequenceCount = buildArpSequence();
+  if (sequenceCount == 0) {
+    releaseLiveVoices();
+    resetArpRuntime(true);
+    return;
+  }
+
+  if (resetArp || arpStepIndex >= sequenceCount) {
+    arpStepIndex = 0;
+    if (currentArpSwitchMode == ArpSwitchMode::Single) {
+      arpSingleStepsRemaining = sequenceCount;
+      arpSingleAwaitingStop = false;
+    }
+  }
+
+  const uint8_t note =
+      currentArpPattern == ArpPattern::Random ? arpSequence[random(sequenceCount)] : arpSequence[arpStepIndex];
+  const uint8_t velocity =
+      noteCount == 0 ? (activeVoiceVelocities[0] == 0 ? 100 : activeVoiceVelocities[0])
+                     : (noteStack[noteCount - 1].velocity == 0 ? 100 : noteStack[noteCount - 1].velocity);
+  for (uint8_t voice = 0; voice < kLiveVoiceCount; ++voice) {
+    assignVoice(voice, note, velocity == 0 ? 100 : velocity);
+  }
+  lastArpStepMs = millis();
+  refreshModulatedState();
+
+  if (currentArpSwitchMode == ArpSwitchMode::Single && arpSingleStepsRemaining > 0) {
+    --arpSingleStepsRemaining;
+    if (arpSingleStepsRemaining == 0) {
+      arpSingleAwaitingStop = true;
+    }
+  }
+}
+
+void applyPerformanceState(bool resetArp) {
+  syncPerformanceEngineState();
+  switch (currentPerformanceMode) {
+    case PerformanceMode::Unison:
+      applyUnisonState();
+      break;
+    case PerformanceMode::Arp:
+      applyArpState(resetArp);
+      break;
+    case PerformanceMode::Poly:
+      applyPolyState();
+      break;
+  }
+}
+
+void serviceArp(uint32_t now) {
+  if (runtimeMode != RuntimeMode::MidiPanel || currentPerformanceMode != PerformanceMode::Arp) {
+    return;
+  }
+  const uint8_t sequenceCount = buildArpSequence();
+  if (sequenceCount == 0) {
+    return;
+  }
+  if (currentArpSwitchMode == ArpSwitchMode::Single &&
+      arpSingleStepsRemaining == 0 &&
+      !arpSingleAwaitingStop) {
+    return;
+  }
+  const uint32_t intervalMs = arpStepIntervalMs();
+  if (now - lastArpStepMs < intervalMs) {
+    return;
+  }
+  if (arpSingleAwaitingStop) {
+    releaseLiveVoices();
+    arpSingleAwaitingStop = false;
+    return;
+  }
+  arpStepIndex = (arpStepIndex + 1) % sequenceCount;
+  applyArpState(false);
+}
+
+void serviceArpMidiClockPulse() {
+  return;
+}
+
+void serviceArpTransportStart() {
+  return;
+}
+
+void serviceArpTransportStop() {
+  return;
+}
+
+void maybeRefreshSwitchState() {
+  const auto& switches = ControlSurface::switches();
+  if (!switches.available) {
+    return;
+  }
+
+  const PerformanceMode nextPerformanceMode = decodePerformanceMode(switches);
+  const ArpSwitchMode nextArpSwitchMode = decodeArpSwitchMode(switches);
+  const EnvelopeTarget nextEnvelopeTarget = decodeEnvelopeTarget(switches);
+  const EffectMode nextEffectMode = decodeEffectMode(switches.chorus);
+  const LfoSwitchMode nextLfo1Mode = decodeLfoMode(switches.lfo1);
+  const LfoSwitchMode nextLfo2Mode = decodeLfoMode(switches.lfo2);
+  bool performanceRefreshNeeded = false;
+  bool effectRefreshNeeded = false;
+  const char* debugReason = nullptr;
+
+  if (nextPerformanceMode != currentPerformanceMode) {
+    currentPerformanceMode = nextPerformanceMode;
+    debugReason = debugReason == nullptr ? "performance" : "switches";
+    if (currentPerformanceMode == PerformanceMode::Arp) {
+      if (noteCount > 0) {
+        seedArpPoolFromPressedNotes();
+      } else {
+        clearArpNotePool();
+      }
+    }
+    resetArpRuntime(true);
+    performanceRefreshNeeded = true;
+  }
+
+  if (nextArpSwitchMode != currentArpSwitchMode) {
+    currentArpSwitchMode = nextArpSwitchMode;
+    debugReason = debugReason == nullptr ? "arpmode" : "switches";
+    if (currentPerformanceMode == PerformanceMode::Arp) {
+      if (noteCount > 0 || !arpUsesLatchedPool()) {
+        seedArpPoolFromPressedNotes();
+      }
+      resetArpRuntime(true);
+      performanceRefreshNeeded = true;
+    }
+  }
+
+  if (nextEnvelopeTarget != currentEnvelopeTarget) {
+    currentEnvelopeTarget = nextEnvelopeTarget;
+    debugReason = debugReason == nullptr ? "envmode" : "switches";
+    performanceRefreshNeeded = true;
+  }
+
+  if (nextEffectMode != currentEffectMode) {
+    currentEffectMode = nextEffectMode;
+    debugReason = debugReason == nullptr ? "fxmode" : "switches";
+    effectRefreshNeeded = true;
+  }
+
+  if (panelLfos[0].mode != nextLfo1Mode) {
+    panelLfos[0].mode = nextLfo1Mode;
+    debugReason = debugReason == nullptr ? "lfo1mode" : "switches";
+    performanceRefreshNeeded = true;
+  }
+
+  if (panelLfos[1].mode != nextLfo2Mode) {
+    panelLfos[1].mode = nextLfo2Mode;
+    debugReason = debugReason == nullptr ? "lfo2mode" : "switches";
+    performanceRefreshNeeded = true;
+  }
+
+  if (effectRefreshNeeded) {
+    updateEffectRouting();
+  }
+
+  if (performanceRefreshNeeded) {
+    triggerPanelLfos(true, true);
+    applyPerformanceState(true);
+  }
+
+  if (effectRefreshNeeded || performanceRefreshNeeded) {
+    printMidiPanelDebugSummary(DebugEventSource::ControlSurfaceMode,
+                               debugReason == nullptr ? "switches" : debugReason);
+  }
+}
+
+void allNotesOffPerformance() {
+  noteCount = 0;
+  clearArpNotePool();
+  releaseLiveVoices();
+  resetArpRuntime(true);
+  modEnvelope.stage = ModEnvelope::Stage::Release;
+}
+
+float sidFrequencyWordToHz(uint16_t word) {
+  return (static_cast<float>(word) * static_cast<float>(kSidClockHz)) / 16777216.0f;
+}
+
+float sidWaveToMorph(uint8_t control) {
+  const uint8_t wave = control & 0xF0u;
+  if (wave & 0x80u) return 0.875f;
+  if (wave & 0x40u) return 0.625f;
+  if (wave & 0x20u) return 0.375f;
+  if (wave & 0x10u) return 0.125f;
+  return -1.0f;
+}
+
+float sidPulseWidthToNormalized(uint16_t word) {
+  const float norm = static_cast<float>(word & 0x0FFFu) / 4095.0f;
+  return 0.08f + (0.84f * clamp01(norm));
+}
+
+uint8_t mapSidFilterMode(uint8_t sidModeBits) {
+  switch (sidModeBits & 0x07u) {
+    case 0x00:
+      return 0;
+    case 0x01:
+      return 1;
+    case 0x02:
+      return 2;
+    case 0x03:
+      return 6;
+    case 0x04:
+      return 3;
+    case 0x05:
+      return 4;
+    case 0x06:
+      return 7;
+    case 0x07:
+    default:
+      return 5;
+  }
+}
+
+void resetSerialCompatState() {
+  serialProbeCount = 0;
+  serialQueueHead = 0;
+  serialQueueTail = 0;
+  serialQueueCount = 0;
+  serialCurrentEventValid = false;
+  serialCompatClockStarted = false;
+  serialCurrentEventDueUs = 0;
+  memset(sidRegisters, 0, sizeof(sidRegisters));
+  memset(sidCompatGates, 0, sizeof(sidCompatGates));
+  serialCompatDebug = {};
+}
+
+void enterMidiPanelMode() {
+  if (runtimeMode == RuntimeMode::SerialSidCompat) {
+    printSerialCompatDebugSummary("return-midi");
+  }
+  runtimeMode = RuntimeMode::MidiPanel;
+  resetSerialCompatState();
+  withSynthLock([&]() {
+    synth.setCompatMode(false);
+    synth.allNotesOff();
+  });
+  noteCount = 0;
+  clearArpNotePool();
+  resetArpRuntime(true);
+  silenceLiveVoices();
+  modEnvelope = {};
+  currentEnvPitchCents = 0.0f;
+  currentEnvFilterNorm = 0.0f;
+  withSynthLock([&]() { synth.setDetuneCents(0.0f); });
+  ControlSurface::rebasePots();
+  applyInitialPanelAssignments();
+  syncPerformanceEngineState();
+  lastLfoRefreshMs = millis();
+}
+
+void enterSerialSidCompatMode() {
+  if (runtimeMode == RuntimeMode::SerialSidCompat) {
+    return;
+  }
+
+  runtimeMode = RuntimeMode::SerialSidCompat;
+  resetSerialCompatState();
+  withSynthLock([&]() { synth.allNotesOff(); });
+  noteCount = 0;
+  clearArpNotePool();
+  silenceLiveVoices();
+  withSynthLock([&]() {
+    synth.setCompatMode(true);
+    synth.setSingleOscillatorMode(false);
+    for (uint8_t voice = kLiveVoiceCount; voice < MalmAuroraEngine::kVoiceCount; ++voice) {
+      synth.silenceVoiceSlot(voice);
+    }
+    synth.setDetuneCents(0.0f);
+    synth.setGlideMs(0.0f);
+    synth.setCompatMasterLevel(0.8f);
+  });
+}
+
+void queueSerialSidEvent(uint16_t deltaCycles, uint8_t addr, uint8_t value, uint32_t now) {
+  if (!(addr <= 0x18u || addr == kSidDelayAddr)) {
+    return;
+  }
+
+  enterSerialSidCompatMode();
+
+  if (serialCompatDebug.sessionStartMs == 0) {
+    serialCompatDebug.sessionStartMs = now;
+  }
+  ++serialCompatDebug.eventCount;
+  if (addr == kSidDelayAddr) {
+    ++serialCompatDebug.delayEventCount;
+    serialCompatDebug.currentZeroDeltaBurst = 0;
+  } else {
+    ++serialCompatDebug.writeCount;
+    if (deltaCycles == 0) {
+      ++serialCompatDebug.zeroDeltaWriteCount;
+      ++serialCompatDebug.currentZeroDeltaBurst;
+      if (serialCompatDebug.currentZeroDeltaBurst > serialCompatDebug.maxZeroDeltaBurst) {
+        serialCompatDebug.maxZeroDeltaBurst = serialCompatDebug.currentZeroDeltaBurst;
+      }
+    } else {
+      serialCompatDebug.currentZeroDeltaBurst = 0;
+    }
+
+    if (addr <= 0x06u) {
+      ++serialCompatDebug.voiceWriteCount[0];
+    } else if (addr <= 0x0Du) {
+      ++serialCompatDebug.voiceWriteCount[1];
+    } else if (addr <= 0x14u) {
+      ++serialCompatDebug.voiceWriteCount[2];
+    } else {
+      ++serialCompatDebug.filterWriteCount;
+      if (deltaCycles < serialCompatDebug.minFilterDeltaCycles) {
+        serialCompatDebug.minFilterDeltaCycles = deltaCycles;
+      }
+      if (addr == 0x18u) {
+        ++serialCompatDebug.volumeWriteCount;
+        if (deltaCycles < serialCompatDebug.minVolumeDeltaCycles) {
+          serialCompatDebug.minVolumeDeltaCycles = deltaCycles;
+        }
+      }
+    }
+  }
+  if (deltaCycles > serialCompatDebug.maxDeltaCycles) {
+    serialCompatDebug.maxDeltaCycles = deltaCycles;
+  }
+
+  const bool queued = withSynthLockResult([&]() {
+    return synth.enqueueCompatSidEvent(deltaCycles, addr, value);
+  });
+  if (!queued) {
+    ++serialCompatDebug.droppedEventCount;
+  }
+  lastSerialSidRxMs = now;
+  noteMidiActivity();
+}
+
+bool popSerialSidEvent(SerialSidEvent& event) {
+  if (serialQueueCount == 0) {
+    return false;
+  }
+  event = serialQueue[serialQueueHead];
+  serialQueueHead = (serialQueueHead + 1u) % kSerialQueueCapacity;
+  --serialQueueCount;
+  return true;
+}
+
+void processSerialSidStream(uint32_t now) {
+  while (Serial.available() > 0) {
+    const int nextByte = Serial.read();
+    if (nextByte < 0) {
+      break;
+    }
+
+    serialProbeBuffer[serialProbeCount++] = static_cast<uint8_t>(nextByte);
+    if (serialProbeCount < kSerialTimedEventSize) {
+      continue;
+    }
+
+    const uint16_t deltaCycles =
+        static_cast<uint16_t>(serialProbeBuffer[0]) |
+        (static_cast<uint16_t>(serialProbeBuffer[1]) << 8);
+    queueSerialSidEvent(deltaCycles, serialProbeBuffer[2], serialProbeBuffer[3], now);
+    serialProbeCount = 0;
+  }
+}
+
+void updateSidCompatVoice(uint8_t voiceIndex) {
+  const uint8_t base = voiceIndex * 7u;
+  const uint16_t freqWord =
+      static_cast<uint16_t>(sidRegisters[base]) |
+      (static_cast<uint16_t>(sidRegisters[base + 1]) << 8);
+  const uint16_t pulseWord =
+      static_cast<uint16_t>(sidRegisters[base + 2]) |
+      ((static_cast<uint16_t>(sidRegisters[base + 3] & 0x0Fu)) << 8);
+  const uint8_t control = sidRegisters[base + 4];
+  const uint8_t ad = sidRegisters[base + 5];
+  const uint8_t sr = sidRegisters[base + 6];
+  const bool gate = (control & 0x01u) != 0;
+
+  withSynthLock([&]() {
+    synth.setCompatVoiceFrequency(voiceIndex, sidFrequencyWordToHz(freqWord));
+    synth.setCompatVoiceWaveMorph(voiceIndex, sidWaveToMorph(control));
+    synth.setCompatVoicePulseWidth(voiceIndex, sidPulseWidthToNormalized(pulseWord));
+    synth.setCompatVoiceAdsr(
+        voiceIndex,
+        kSidAttackMs[(ad >> 4) & 0x0Fu],
+        kSidDecayReleaseMs[ad & 0x0Fu],
+        static_cast<float>((sr >> 4) & 0x0Fu) / 15.0f,
+        kSidDecayReleaseMs[sr & 0x0Fu]);
+
+    if (gate != sidCompatGates[voiceIndex]) {
+      sidCompatGates[voiceIndex] = gate;
+      synth.setCompatVoiceGate(voiceIndex, gate);
+    }
+  });
+}
+
+void updateSidCompatFilter() {
+  const uint16_t cutoffWord =
+      ((static_cast<uint16_t>(sidRegisters[0x16] & 0x07u)) << 8) |
+      static_cast<uint16_t>(sidRegisters[0x15]);
+  withSynthLock([&]() {
+    synth.setCutoffNormalized(static_cast<float>(cutoffWord) / 2047.0f);
+    synth.setResonance(0.0f);
+    synth.setFilterMode(mapSidFilterMode((sidRegisters[0x18] >> 4) & 0x07u));
+    synth.setCompatMasterLevel(static_cast<float>(sidRegisters[0x18] & 0x0Fu) / 15.0f);
+  });
+}
+
+void applySidCompatWrite(uint8_t addr, uint8_t value) {
+  if (addr > 0x18u) {
+    return;
+  }
+
+  sidRegisters[addr] = value;
+
+  if (addr <= 0x06u) {
+    updateSidCompatVoice(0);
+    return;
+  }
+  if (addr >= 0x07u && addr <= 0x0Du) {
+    updateSidCompatVoice(1);
+    return;
+  }
+  if (addr >= 0x0Eu && addr <= 0x14u) {
+    updateSidCompatVoice(2);
+    return;
+  }
+  if (addr >= 0x15u && addr <= 0x18u) {
+    updateSidCompatFilter();
+  }
+}
+
+void serviceSerialSidPlayback() {
+  if (runtimeMode != RuntimeMode::SerialSidCompat) {
+    return;
+  }
+}
+
+void printSerialCompatDebugSummary(const char* reason) {
+  if (!kSerialCompatDebug || serialCompatDebug.eventCount == 0) {
+    return;
+  }
+
+  const MalmAuroraEngine::DebugState state = withSynthLockResult([&]() {
+    MalmAuroraEngine::DebugState result;
+    synth.getDebugState(result);
+    return result;
+  });
+  const uint32_t now = millis();
+  const uint32_t durationMs =
+      serialCompatDebug.sessionStartMs == 0 ? 0 : (now - serialCompatDebug.sessionStartMs);
+  const float writesPerSecond =
+      durationMs == 0 ? 0.0f : (serialCompatDebug.writeCount * 1000.0f) / durationMs;
+  const float eventsPerSecond =
+      durationMs == 0 ? 0.0f : (serialCompatDebug.eventCount * 1000.0f) / durationMs;
+  const float cpuNow = AudioProcessorUsage();
+  const float cpuMax = AudioProcessorUsageMax();
+  const int memNow = AudioMemoryUsage();
+  const int memMax = AudioMemoryUsageMax();
+
+  Serial.println();
+  Serial.printf(
+      "[AURORA] reason=%s dur=%lums events=%lu writes=%lu delays=%lu ev/s=%.1f wr/s=%.1f "
+      "qmax=%lu drop=%lu z0=%lu burst=%lu maxd=%u late=%lu lateMax=%.2f svcBurst=%u fmin=%u vmin=%u\n",
+      reason,
+      static_cast<unsigned long>(durationMs),
+      static_cast<unsigned long>(serialCompatDebug.eventCount),
+      static_cast<unsigned long>(serialCompatDebug.writeCount),
+      static_cast<unsigned long>(serialCompatDebug.delayEventCount),
+      eventsPerSecond,
+      writesPerSecond,
+      static_cast<unsigned long>(state.compatQueueHighWater),
+      static_cast<unsigned long>(state.compatDroppedEvents),
+      static_cast<unsigned long>(serialCompatDebug.zeroDeltaWriteCount),
+      static_cast<unsigned long>(serialCompatDebug.maxZeroDeltaBurst),
+      serialCompatDebug.maxDeltaCycles,
+      static_cast<unsigned long>(state.compatLateEventCount),
+      state.compatMaxLateCycles,
+      state.compatMaxEventsPerService,
+      serialCompatDebug.minFilterDeltaCycles == 0xFFFFu ? 0u : serialCompatDebug.minFilterDeltaCycles,
+      serialCompatDebug.minVolumeDeltaCycles == 0xFFFFu ? 0u : serialCompatDebug.minVolumeDeltaCycles);
+
+  Serial.printf(
+      "[AURORA] audio cpu=%.2f/%.2f mem=%d/%d filter mode=%u cutoff=%u ccur=%.3f ctgt=%.3f fc=%.0f clag=%.3f res=%u vol=%u vcur=%.3f vtgt=%.3f vc=%.0f vlag=%.3f route=0x%X off3=%u v1=%lu v2=%lu v3=%lu fwr=%lu vwr=%lu\n",
+      cpuNow,
+      cpuMax,
+      memNow,
+      memMax,
+      state.filterMode,
+      state.compatCutoffWord,
+      state.compatCutoffCurrent,
+      state.compatCutoffTarget,
+      state.compatFilterCyclesSinceWrite,
+      state.compatPeakCutoffLag,
+      state.compatResonanceNibble,
+      state.compatVolumeNibble,
+      state.compatVolumeCurrent,
+      state.compatVolumeTarget,
+      state.compatVolumeCyclesSinceWrite,
+      state.compatPeakVolumeLag,
+      state.compatFilterRouteMask,
+      state.compatVoice3Off ? 1u : 0u,
+      static_cast<unsigned long>(serialCompatDebug.voiceWriteCount[0]),
+      static_cast<unsigned long>(serialCompatDebug.voiceWriteCount[1]),
+      static_cast<unsigned long>(serialCompatDebug.voiceWriteCount[2]),
+      static_cast<unsigned long>(serialCompatDebug.filterWriteCount),
+      static_cast<unsigned long>(serialCompatDebug.volumeWriteCount));
+
+  for (uint8_t voiceIndex = 0; voiceIndex < 3; ++voiceIndex) {
+    const auto& voice = state.voices[voiceIndex];
+
+    Serial.printf(
+        "[AURORA] v%u active=%u gate=%u wave=%s cur=%.2fHz tgt=%.2fHz env=%s lvl=%.3f pw=%.3f\n",
+        voiceIndex + 1u,
+        voice.active ? 1u : 0u,
+        voice.held ? 1u : 0u,
+        voice.waveform,
+        voice.currentFreq,
+        voice.targetFreq,
+        voice.stage,
+        voice.envelope,
+        voice.pulseWidth);
+  }
+
+  if (state.compatDroppedEvents > 0 ||
+      state.compatQueueHighWater > (kSerialQueueCapacity * 3u / 4u) ||
+      state.compatLateEventCount > 0 ||
+      serialCompatDebug.maxZeroDeltaBurst > 32u) {
+    Serial.println("[AURORA] warn=heavy-write-session");
+  }
+
+  AudioProcessorUsageMaxReset();
+  AudioMemoryUsageMaxReset();
+}
+
+const char* debugEventPrefix(DebugEventSource source) {
+  switch (source) {
+    case DebugEventSource::Midi:
+      return "MID";
+    case DebugEventSource::ControlSurfacePot:
+      return "CSP";
+    case DebugEventSource::ControlSurfaceMode:
+      return "CSM";
+  }
+  return "DBG";
+}
+
+const char* filterModeName(uint8_t mode) {
+  switch (mode) {
+    case 0:
+      return "bypass";
+    case 1:
+      return "lowpass";
+    case 2:
+      return "bandpass";
+    case 3:
+      return "highpass";
+    case 4:
+      return "notch";
+    case 5:
+      return "low+high";
+    case 6:
+      return "band+low";
+    case 7:
+      return "band+high";
+    default:
+      return "unknown";
+  }
+}
+
+const char* lfoModeName(LfoSwitchMode mode) {
+  switch (mode) {
+    case LfoSwitchMode::On:
+      return "on";
+    case LfoSwitchMode::Sync:
+      return "sync";
+    case LfoSwitchMode::Off:
+    default:
+      return "off";
+  }
+}
+
+const char* effectModeName(EffectMode mode) {
+  switch (mode) {
+    case EffectMode::Chorus:
+      return "chorus";
+    case EffectMode::Echo:
+      return "echo";
+    case EffectMode::Off:
+    default:
+      return "off";
+  }
+}
+
+const char* lfoTargetName(LfoTarget target) {
+  switch (target) {
+    case LfoTarget::Pitch:
+      return "pitch";
+    case LfoTarget::PulseWidth:
+      return "pw";
+    case LfoTarget::Waveform:
+      return "wave-x";
+    case LfoTarget::Cutoff:
+      return "cutoff";
+    case LfoTarget::Detune:
+    default:
+      return "detune";
+  }
+}
+
+void formatMsLabel(float ms, char* buffer, size_t bufferSize) {
+  if (isinf(ms)) {
+    snprintf(buffer, bufferSize, "inf");
+    return;
+  }
+  snprintf(buffer, bufferSize, "%.1f", ms);
+}
+
+void printVoiceStateTrace() {
+  if (!kVoiceStateTraceDebug || runtimeMode != RuntimeMode::MidiPanel) {
+    return;
+  }
+
+  const MalmAuroraEngine::DebugState state = withSynthLockResult([&]() {
+    MalmAuroraEngine::DebugState result;
+    synth.getDebugState(result);
+    return result;
+  });
+  const float lfoWave = 0.0f;
+  const auto& wavePot = ControlSurface::pot(ControlSurface::PotId::WavePreset);
+  const size_t wavePotIndex = mapWavePotToWaveIndex(wavePot);
+  char line[384];
+  size_t offset = 0;
+
+  offset += static_cast<size_t>(snprintf(line + offset,
+                                         sizeof(line) - offset,
+                                         "[VMS] gw=%s wp=%u wi=%u lw=%.3f",
+                                         state.waveform,
+                                         wavePot.out,
+                                         static_cast<unsigned>(wavePotIndex),
+                                         lfoWave));
+  for (uint8_t i = 0; i < 2; ++i) {
+    if (offset < sizeof(line)) {
+      offset += static_cast<size_t>(snprintf(line + offset,
+                                             sizeof(line) - offset,
+                                             " l%u=%s/%s/%.2f",
+                                             i + 1u,
+                                             lfoModeName(panelLfos[i].mode),
+                                             lfoTargetName(panelLfos[i].target),
+                                             panelLfos[i].depth));
+    }
+  }
+  for (uint8_t i = 0; i < MalmAuroraEngine::kVoiceCount; ++i) {
+    const auto& voice = state.voices[i];
+    if (offset >= sizeof(line)) {
+      break;
+    }
+    offset += static_cast<size_t>(snprintf(line + offset,
+                                           sizeof(line) - offset,
+                                           " v%u=",
+                                           i + 1u));
+    if (offset >= sizeof(line)) {
+      break;
+    }
+    if (!voice.active) {
+      offset += static_cast<size_t>(snprintf(line + offset, sizeof(line) - offset, "-"));
+      continue;
+    }
+    offset += static_cast<size_t>(snprintf(line + offset,
+                                           sizeof(line) - offset,
+                                           "%u,%s,%s,%.3f",
+                                           voice.note,
+                                           voice.waveform,
+                                           voice.stage,
+                                           voice.envelope));
+  }
+  line[sizeof(line) - 1] = '\0';
+
+  if (lastVoiceStateTraceValid && strcmp(line, lastVoiceStateTraceLine) == 0) {
+    return;
+  }
+
+  strncpy(lastVoiceStateTraceLine, line, sizeof(lastVoiceStateTraceLine) - 1);
+  lastVoiceStateTraceLine[sizeof(lastVoiceStateTraceLine) - 1] = '\0';
+  lastVoiceStateTraceValid = true;
+  Serial.println(lastVoiceStateTraceLine);
+}
+
+void printControlSurfacePotTrace(ControlSurface::PotId id, const ControlSurface::PotReading& reading) {
+  Serial.printf(
+      "[CSP] pot=%s out=%u raw=%u ema=%u norm=%.3f\n",
+      ControlSurface::potName(id),
+      static_cast<unsigned>(reading.out),
+      static_cast<unsigned>(reading.raw),
+      static_cast<unsigned>(reading.ema),
+      ControlSurface::normalized(id));
+}
+
+void printControlSurfaceSwitchTrace(const ControlSurface::SwitchSnapshot& switches) {
+  Serial.printf(
+      "[CSM] raw=0x%04X sid=%s poly=%s arp=%s env=%s chorus=%s lfo1=%s lfo2=%s\n",
+      static_cast<unsigned>(switches.rawBits),
+      switches.sidChip,
+      switches.polyphony,
+      switches.arpeggiator,
+      switches.envelope,
+      switches.chorus,
+      switches.lfo1,
+      switches.lfo2);
+}
+
+void serviceControlSurfaceSerialTest() {
+  static bool printedInitialSwitches = false;
+  static uint16_t lastSwitchBits = 0xFFFFu;
+  static bool lastSwitchAvailable = false;
+
+  const auto& switches = ControlSurface::switches();
+  if (!printedInitialSwitches || switches.available != lastSwitchAvailable || switches.rawBits != lastSwitchBits) {
+    printControlSurfaceSwitchTrace(switches);
+    printedInitialSwitches = true;
+    lastSwitchAvailable = switches.available;
+    lastSwitchBits = switches.rawBits;
+  }
+
+  for (uint8_t i = 0; i < static_cast<uint8_t>(ControlSurface::PotId::Count); ++i) {
+    const auto id = static_cast<ControlSurface::PotId>(i);
+    const auto& reading = ControlSurface::pot(id);
+    if (!reading.changed) {
+      continue;
+    }
+    printControlSurfacePotTrace(id, reading);
+  }
+}
+
+void printRpAudioDiagnostics(uint32_t now) {
+#if defined(ARDUINO_ARCH_RP2040)
+  if (now - rpAudioDiagLastMs < kRpAudioDiagIntervalMs) {
+    return;
+  }
+  rpAudioDiagLastMs = now;
+
+  const uint32_t serviceCalls = rpAudioServiceCalls;
+  const uint32_t framesRendered = rpAudioFramesRendered;
+  const uint32_t underflows = rpAudioUnderflowCount;
+  const uint32_t availableMin = rpAudioAvailableMin == 0xFFFFFFFFu ? 0u : rpAudioAvailableMin;
+  const uint32_t availableMax = rpAudioAvailableMax;
+  const uint32_t noWriteCount = rpAudioNoWriteCount;
+  const uint32_t lockWaitCore0Us = rpAudioLockWaitCore0Us;
+  const uint32_t lockWaitCore1Us = rpAudioLockWaitCore1Us;
+  const uint32_t lockWaitMaxUs = rpAudioLockWaitMaxUs;
+  const uint32_t core1Loops = rpAudioCore1LoopCount;
+  const uint32_t midiReads = rpMidiReadCount;
+  const uint32_t controlUpdates = rpControlUpdateCount;
+
+  rpAudioServiceCalls = 0;
+  rpAudioFramesRendered = 0;
+  rpAudioUnderflowCount = 0;
+  rpAudioAvailableMin = 0xFFFFFFFFu;
+  rpAudioAvailableMax = 0;
+  rpAudioNoWriteCount = 0;
+  rpAudioLockWaitCore0Us = 0;
+  rpAudioLockWaitCore1Us = 0;
+  rpAudioLockWaitMaxUs = 0;
+  rpAudioCore1LoopCount = 0;
+  rpMidiReadCount = 0;
+  rpControlUpdateCount = 0;
+
+  const uint32_t freeHeap = static_cast<uint32_t>(rp2040.getFreeHeap());
+  const uint32_t usedHeap = static_cast<uint32_t>(rp2040.getUsedHeap());
+
+  Serial.printf(
+      "[RPD] svc=%lu fr=%lu uf=%lu aw=%lu..%lu nw=%lu midi=%lu cs=%lu c1=%lu "
+      "lock=%lu/%lu max=%lu heap=%lu/%lu audio=%s\n",
+      static_cast<unsigned long>(serviceCalls),
+      static_cast<unsigned long>(framesRendered),
+      static_cast<unsigned long>(underflows),
+      static_cast<unsigned long>(availableMin),
+      static_cast<unsigned long>(availableMax),
+      static_cast<unsigned long>(noWriteCount),
+      static_cast<unsigned long>(midiReads),
+      static_cast<unsigned long>(controlUpdates),
+      static_cast<unsigned long>(core1Loops),
+      static_cast<unsigned long>(lockWaitCore0Us),
+      static_cast<unsigned long>(lockWaitCore1Us),
+      static_cast<unsigned long>(lockWaitMaxUs),
+      static_cast<unsigned long>(freeHeap),
+      static_cast<unsigned long>(usedHeap),
+      rpAudioReady ? "ok" : "fail");
+#else
+  (void)now;
+#endif
+}
+
+void printMidiPanelDebugSummary(DebugEventSource source, const char* reason) {
+  if (!kMidiPanelDebug || kVoiceStateTraceDebug || runtimeMode != RuntimeMode::MidiPanel) {
+    return;
+  }
+
+  const MalmAuroraEngine::DebugState state = withSynthLockResult([&]() {
+    MalmAuroraEngine::DebugState result;
+    synth.getDebugState(result);
+    return result;
+  });
+  char releaseLabel[16];
+  formatMsLabel(state.releaseMs, releaseLabel, sizeof(releaseLabel));
+
+  Serial.println();
+  Serial.printf(
+      "[%s] -reason=%s-\n",
+      debugEventPrefix(source),
+      reason);
+  Serial.printf(
+      "      %s pw=%.3f detune=%.2f oct=%s\n",
+      state.waveform,
+      state.pulseWidth,
+      unisonDetuneCents,
+      unisonOctaveSpreadEnabled ? "spread" : "off");
+  Serial.printf(
+      "      adsr=%.1f/%.1f/%.2f/%s glide=%.1f gain=%.2f\n",
+      state.attackMs,
+      state.decayMs,
+      state.sustainLevel,
+      releaseLabel,
+      state.glideMs,
+      state.masterGain);
+  if (currentEffectMode == EffectMode::Echo) {
+    Serial.printf(
+        "      fx=%s amt=%.3f fb=%.3f\n",
+        effectModeName(currentEffectMode),
+        currentEffectPotNorm,
+        currentEchoFeedback);
+  } else {
+    Serial.printf(
+        "      fx=%s amt=%.3f room=%.3f\n",
+        effectModeName(currentEffectMode),
+        currentEffectPotNorm,
+        currentReverbRoomSize);
+  }
+  Serial.printf(
+      "      mode=%u %s\n",
+      state.filterMode,
+      filterModeName(state.filterMode));
+  Serial.printf(
+      "      cutoff=%.3f res=%.3f\n",
+      state.cutoffNorm,
+      state.resonanceNorm);
+
+  for (uint8_t i = 0; i < MalmAuroraEngine::kVoiceCount; ++i) {
+    const auto& voice = state.voices[i];
+    if (!voice.active) {
+      continue;
+    }
+
+    Serial.printf(
+        "[%s] v%u note=%u active=%u held=%u wave=%s gate=%s env=%s\n",
+        debugEventPrefix(source),
+        i + 1u,
+        voice.note,
+        voice.active ? 1u : 0u,
+        voice.held ? 1u : 0u,
+        voice.waveform,
+        voice.held ? "on" : "off",
+        voice.stage);
+    Serial.printf(
+        "      cur=%.2fHz tgt=%.2fHz lvl=%.3f pw=%.3f\n",
+        voice.currentFreq,
+        voice.targetFreq,
+        voice.envelope,
+        voice.pulseWidth);
+  }
+}
+
+void handleNoteOn(byte channel, byte note, byte velocity) {
+  (void)channel;
+  if (runtimeMode != RuntimeMode::MidiPanel) {
+    noteMidiActivity();
+    return;
+  }
+  if (velocity == 0) {
+    handleNoteOff(channel, note, velocity);
+  } else {
+  const int existing = findNote(note);
+  if (existing >= 0) {
+    removeNoteAt(static_cast<uint8_t>(existing));
+  }
+  if (noteCount < kNoteStackSize) {
+      noteStack[noteCount++] = {note, velocity};
+    } else {
+      removeNoteAt(0);
+      noteStack[noteCount++] = {note, velocity};
+    }
+
+    if (currentPerformanceMode == PerformanceMode::Arp) {
+      const bool latchedArp = arpUsesLatchedPool();
+      const bool wasIdle = arpNotePoolCount == 0;
+      seedArpPoolFromPressedNotes();
+      if (latchedArp && !wasIdle) {
+        refreshArpVoicesAtCurrentStep();
+        printMidiPanelDebugSummary(DebugEventSource::Midi, "note-on");
+        noteMidiActivity();
+        return;
+      }
+    }
+
+    triggerPanelLfos(false, true);
+    modEnvelope.stage = ModEnvelope::Stage::Attack;
+    modEnvelope.level = 0.0f;
+    modEnvelope.lastUpdateMicros = micros();
+    if (currentPerformanceMode == PerformanceMode::Arp) {
+      resetArpRuntime(true);
+    }
+    applyPerformanceState(true);
+  }
+  printMidiPanelDebugSummary(DebugEventSource::Midi, velocity == 0 ? "note-off-via-noteon" : "note-on");
+  noteMidiActivity();
+}
+
+void handleNoteOff(byte channel, byte note, byte velocity) {
+  (void)channel;
+  (void)velocity;
+  if (runtimeMode != RuntimeMode::MidiPanel) {
+    noteMidiActivity();
+    return;
+  }
+
+  const int existing = findNote(note);
+  if (existing >= 0) {
+    removeNoteAt(static_cast<uint8_t>(existing));
+  }
+
+  if (currentPerformanceMode == PerformanceMode::Arp) {
+    if (arpUsesLatchedPool()) {
+      printMidiPanelDebugSummary(DebugEventSource::Midi, "note-off");
+      noteMidiActivity();
+      return;
+    }
+    seedArpPoolFromPressedNotes();
+    resetArpRuntime(true);
+  }
+
+  if (noteCount == 0) {
+    modEnvelope.stage = ModEnvelope::Stage::Release;
+    modEnvelope.lastUpdateMicros = micros();
+  }
+
+  applyPerformanceState(true);
+  printMidiPanelDebugSummary(DebugEventSource::Midi, "note-off");
+  noteMidiActivity();
+}
+
+void handleControlChange(byte channel, byte control, byte value) {
+  (void)channel;
+  (void)value;
+  if (runtimeMode != RuntimeMode::MidiPanel) {
+    noteMidiActivity();
+    return;
+  }
+  if (control == 120 || control == 123) {
+    allNotesOffPerformance();
+    printMidiPanelDebugSummary(DebugEventSource::Midi, "all-notes-off");
+  }
+  noteMidiActivity();
+}
+
+bool setupRpAudio() {
+#if defined(ARDUINO_ARCH_RP2040)
+  rpAudioOut.setSysClk(kRpAudioSampleRate);
+  rpAudioOut.setBCLK(PIN_LCK_AUDIO_BOARD);
+  rpAudioOut.swapClocks();
+  rpAudioOut.setDATA(PIN_DIN_AUDIO_BOARD);
+  rpAudioOut.setMCLK(PIN_SCK_AUDIO_BOARD);
+  rpAudioOut.setMCLKmult(256);
+  rpAudioOut.setBitsPerSample(16);
+  rpAudioOut.setBuffers(kRpAudioBufferCount, kRpAudioBufferWords);
+  rpAudioReady = rpAudioOut.begin(kRpAudioSampleRate);
+  return rpAudioReady;
+#else
+  return true;
+#endif
+}
+
+void serviceRpAudio() {
+#if defined(ARDUINO_ARCH_RP2040)
+  if (!rpAudioReady) {
+    return;
+  }
+
+  ++rpAudioServiceCalls;
+  const uint32_t initialAvailable = static_cast<uint32_t>(rpAudioOut.availableForWrite());
+  if (initialAvailable < rpAudioAvailableMin) {
+    rpAudioAvailableMin = initialAvailable;
+  }
+  if (initialAvailable > rpAudioAvailableMax) {
+    rpAudioAvailableMax = initialAvailable;
+  }
+  if (initialAvailable < 4u) {
+    ++rpAudioNoWriteCount;
+    if (rpAudioOut.getUnderflow()) {
+      ++rpAudioUnderflowCount;
+    }
+    return;
+  }
+  if (rpAudioOut.getUnderflow()) {
+    ++rpAudioUnderflowCount;
+  }
+
+  size_t frames = initialAvailable / 4u;
+  if (frames > kRpAudioFramesPerService) {
+    frames = kRpAudioFramesPerService;
+  }
+  if (frames > kRpAudioRenderBatchFrames) {
+    frames = kRpAudioRenderBatchFrames;
+  }
+
+  withSynthLock([&]() {
+    for (size_t batch = 0; batch < frames; ++batch) {
+      int16_t left = 0;
+      int16_t right = 0;
+      synth.renderAudioFrame(&left, &right);
+      rpAudioOut.write16(left, right);
+    }
+  });
+  rpAudioFramesRendered += static_cast<uint32_t>(frames);
+#endif
+}
+
+void setupUsbMidiTransport() {
+#if defined(ARDUINO_ARCH_RP2040)
+  usbMidiDevice.begin();
+  panelUsbMidi.begin(MIDI_CHANNEL_OMNI);
+  panelUsbMidi.turnThruOff();
+  panelUsbMidi.setHandleNoteOn(handleNoteOn);
+  panelUsbMidi.setHandleNoteOff(handleNoteOff);
+  panelUsbMidi.setHandleControlChange(handleControlChange);
+  panelUsbMidi.setHandleClock(handleUsbMidiClock);
+  panelUsbMidi.setHandleStart(handleUsbMidiStart);
+  panelUsbMidi.setHandleContinue(handleUsbMidiContinue);
+  panelUsbMidi.setHandleStop(handleUsbMidiStop);
+#else
+  usbMIDI.begin();
+  usbMIDI.setHandleNoteOn(handleNoteOn);
+  usbMIDI.setHandleNoteOff(handleNoteOff);
+  usbMIDI.setHandleControlChange(handleControlChange);
+  usbMIDI.setHandleClock(handleUsbMidiClock);
+  usbMIDI.setHandleStart(handleUsbMidiStart);
+  usbMIDI.setHandleContinue(handleUsbMidiContinue);
+  usbMIDI.setHandleStop(handleUsbMidiStop);
+#endif
+}
+
+void serviceUsbMidiTransport() {
+#if defined(ARDUINO_ARCH_RP2040)
+  while (panelUsbMidi.read()) {
+    ++rpMidiReadCount;
+  }
+#else
+  while (usbMIDI.read()) {
+  }
+#endif
+}
+
+void handleUsbMidiClock() {
+  serviceArpMidiClockPulse();
+}
+
+void handleUsbMidiStart() {
+  serviceArpTransportStart();
+}
+
+void handleUsbMidiContinue() {
+  arpMidiClockCounter = 0;
+}
+
+void handleUsbMidiStop() {
+  serviceArpTransportStop();
+}
+
+}  // namespace
+
+void setup() {
+  Serial.begin(kSerialBaud);
+  AudioMemory(256);
+  pinMode(LED_BUILTIN, OUTPUT);
+  digitalWriteFast(LED_BUILTIN, HIGH);
+
+#if defined(ARDUINO_ARCH_RP2040)
+  mutex_init(&synthMutex);
+#endif
+
+  outputTrim.gain(kOutputTrim);
+  chorusLeft.begin(chorusDelayLeftLine, kChorusDelayLeftSamples, kChorusLeftVoices);
+  chorusRight.begin(chorusDelayRightLine, kChorusDelayRightSamples, kChorusRightVoices);
+  updateEffectRouting();
+  withSynthLock([&]() {
+    synth.setSubMix(kSubMix);
+    synth.setDrive(1.0f);
+    synth.setFilterMode(1);
+    synth.setMasterGain(0.08f);
+  });
+
+  setupUsbMidiTransport();
+
+  ControlSurface::begin();
+  if (kControlSurfaceSerialTest) {
+    Serial.println();
+    Serial.println("== RP2350 Control Surface Test ==");
+    Serial.println("Changed pots print as [CSP], switch state prints as [CSM].");
+  }
+  for (auto& lfo : panelLfos) {
+    lfo.triggerMicros = micros();
+    lfo.lastUpdateMicros = lfo.triggerMicros;
+  }
+  applyInitialPanelAssignments();
+  syncPerformanceEngineState();
+
+#if defined(ARDUINO_ARCH_RP2040)
+  rpAudioCoreStartRequested = true;
+  const uint32_t audioWaitStartMs = millis();
+  while (!rpAudioInitComplete && (millis() - audioWaitStartMs) < 750u) {
+    serviceUsbMidiTransport();
+    delay(1);
+  }
+#else
+  const bool audioReady = setupRpAudio();
+#endif
+
+#if defined(ARDUINO_ARCH_RP2040)
+  const bool audioReady = rpAudioReady;
+#endif
+  Serial.printf("[AURORA] rp-audio=%s\n", audioReady ? "ok" : "failed");
+
+  if (kSerialDebug) {
+    Serial.println();
+    Serial.println("== Malm Aurora ==");
+    Serial.println("Engine: Malm Aurora virtual analog");
+    Serial.println("Voices: 6 polyphonic");
+    Serial.println("Topology: dual-osc + sub -> multimode SVF");
+    Serial.println("USB MIDI only backend enabled");
+  }
+}
+
+void loop() {
+  const uint32_t now = millis();
+  processSerialSidStream(now);
+
+  if (runtimeMode == RuntimeMode::SerialSidCompat &&
+      (now - lastSerialSidRxMs) > kSerialSidIdleMs) {
+    enterMidiPanelMode();
+  }
+
+  serviceUsbMidiTransport();
+
+  serviceSerialSidPlayback();
+  updateStatusLed(now);
+  printRpAudioDiagnostics(now);
+
+  if (runtimeMode == RuntimeMode::MidiPanel) {
+    serviceArp(now);
+    if (now - lastLfoRefreshMs >= kLfoRefreshMs) {
+      lastLfoRefreshMs = now;
+      refreshModulatedState();
+    }
+    if (kVoiceStateTraceDebug && (now - lastVoiceStateTraceMs >= kVoiceStateTraceIntervalMs)) {
+      lastVoiceStateTraceMs = now;
+      printVoiceStateTrace();
+    }
+  }
+
+  if (runtimeMode == RuntimeMode::MidiPanel && (now - lastControlPollMs >= kControlPollMs)) {
+    lastControlPollMs = now;
+    ++rpControlUpdateCount;
+    ControlSurface::update();
+    if (kControlSurfaceSerialTest) {
+      serviceControlSurfaceSerialTest();
+      return;
+    }
+    maybeRefreshSwitchState();
+    for (uint8_t i = 0; i < static_cast<uint8_t>(ControlSurface::PotId::Count); ++i) {
+      const auto id = static_cast<ControlSurface::PotId>(i);
+      const auto& reading = ControlSurface::pot(id);
+      if (!reading.changed) {
+        continue;
+      }
+      applyAssignedPot(id, reading);
+      if (const char* label = potDebugLabel(id)) {
+        printMidiPanelDebugSummary(DebugEventSource::ControlSurfacePot, label);
+      }
+    }
+  }
+}
+
+#if defined(ARDUINO_ARCH_RP2040)
+void setup1() {
+  while (!rpAudioCoreStartRequested) {
+    delay(1);
+  }
+  rpAudioReady = setupRpAudio();
+  rpAudioInitComplete = true;
+}
+
+void loop1() {
+  if (!rpAudioInitComplete || !rpAudioReady) {
+    delay(1);
+    return;
+  }
+  ++rpAudioCore1LoopCount;
+  if (static_cast<uint32_t>(rpAudioOut.availableForWrite()) < kRpAudioWakeThresholdBytes) {
+    delayMicroseconds(kRpAudioIdleSleepUs);
+    return;
+  }
+  serviceRpAudio();
+}
+#endif
